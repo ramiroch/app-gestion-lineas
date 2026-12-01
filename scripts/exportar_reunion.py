@@ -22,6 +22,7 @@ Reglas (CLAUDE.md):
 
 import argparse
 import json
+import math
 import sys
 import traceback
 import warnings
@@ -620,7 +621,8 @@ def _boxplot_centrifuga(ctx: Contexto, variable: str, tipos: tuple, temporada=No
     return figura, datos
 
 
-TOPE_PESADA = 3.0      # % de aceite en fase pesada: eje Y de las figuras 12 (los valores más altos quedan afuera)
+TOPE_PESADA = 3.0      # % de aceite en fase pesada: eje Y de la figura 12 (los valores más altos quedan afuera)
+TOPE_PESADA_MES = 0.3  # eje Y de la 12b (medianas mensuales); se amplía lo justo si una mediana lo pasa
 
 
 def fig_12(ctx: Contexto) -> list[Figura]:
@@ -647,10 +649,14 @@ def fig_12(ctx: Contexto) -> list[Figura]:
     mensual = mensual.sort_values(["temporada", "mes"], key=lambda c: c.map(MESES.index) if c.name == "mes" else c)
     figura = lineas(mensual, "mes", "temporada", "mediana", "Aceite en fase pesada (%, mediana)",
                     orden_meses(mensual["mes"]), COLORES_TEMPORADA, 3)
-    # Con el eje de 0 a 3 % las líneas quedan juntas: sin etiquetas en los puntos (el valor va en el tooltip y en el
-    # Excel) y el N de cada punto en una fila por temporada debajo de cada mes, con el color de la temporada.
+    # Sin etiquetas en los puntos (el valor va en el tooltip y en el Excel) y el N de cada punto en una fila por
+    # temporada debajo de cada mes, con el color de la temporada.
     figura.update_traces(mode="lines+markers", text=None)
-    figura.update_yaxes(range=[0, TOPE_PESADA])
+    maximo = float(mensual["mediana"].max())
+    tope = TOPE_PESADA_MES if maximo <= TOPE_PESADA_MES else math.ceil(maximo * 1.05 * 10) / 10   # lo justo, en décimas
+    aviso = "" if tope == TOPE_PESADA_MES else (f" Eje ampliado a {numero(tope, 1)} %: una mediana mensual llega a "
+                                                 f"{numero(maximo, 2)} %.")
+    figura.update_yaxes(range=[0, tope])
     temporadas = sorted(mensual["temporada"].unique())
     for k, temporada in enumerate(temporadas):
         for mes, n in mensual.loc[mensual["temporada"] == temporada, ["mes", "n"]].itertuples(index=False):
@@ -660,10 +666,11 @@ def fig_12(ctx: Contexto) -> list[Figura]:
                           "sin muestras copiadas", f"N = {numero(mensual['n'].sum(), 0)} muestras",
                           "Mediana mensual: " + "; ".join(f"{t} {numero(s['mediana'].min(), 2)} a "
                                                          f"{numero(s['mediana'].max(), 2)} %"
-                                                         for t, s in mensual.groupby("temporada")) + ".",
+                                                         for t, s in mensual.groupby("temporada")) + "." + aviso,
                           estilizar(figura, "Aceite en fase pesada de las primarias por mes",
                                     f"Mediana mensual, las dos primarias juntas, sin copiadas; N de cada punto debajo "
-                                    f"del mes. N = {numero(mensual['n'].sum(), 0)}").update_layout(
+                                    f"del mes. N = {numero(mensual['n'].sum(), 0)}. Eje ampliado: escala distinta del "
+                                    "gráfico 12").update_layout(
                                         margin=dict(b=70 + 40 * len(temporadas))),   # lugar para las filas de N
                           mensual))
     return figuras
