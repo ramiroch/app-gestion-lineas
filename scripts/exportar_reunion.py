@@ -620,16 +620,53 @@ def _boxplot_centrifuga(ctx: Contexto, variable: str, tipos: tuple, temporada=No
     return figura, datos
 
 
+TOPE_PESADA = 3.0      # % de aceite en fase pesada: eje Y de las figuras 12 (los valores más altos quedan afuera)
+
+
 def fig_12(ctx: Contexto) -> list[Figura]:
     figura, datos = _boxplot_centrifuga(ctx, "aceite_pesada", (PRIMARIA,))
     medianas = datos.groupby(["temporada", "equipo"])["valor"].agg(["count", "median"]).reset_index()
-    return [Figura("12", "Aceite en fase pesada de la primaria", f"{temporadas_texto(ctx)}; sin muestras copiadas",
-                   f"N = {numero(len(datos), 0)} muestras",
-                   "Medianas: " + ", ".join(f"{t} {e} {numero(m, 3)} %" for t, e, m in
-                                           zip(medianas["temporada"], medianas["equipo"], medianas["median"])) + ".",
-                   estilizar(figura, "Aceite en fase pesada de la primaria",
-                             f"Por temporada y equipo, sin copiadas; outliers marcados. N = {numero(len(datos), 0)}"),
-                   medianas)]
+    fuera = datos[datos["valor"] > TOPE_PESADA]
+    nota = (f"{len(fuera)} valor{'es' if len(fuera) > 1 else ''} fuera de escala ("
+            + "; ".join(f"{numero(v, 1)} %, {e} {t}" for v, e, t in zip(fuera["valor"], fuera["equipo"], fuera["temporada"]))
+            + ")") if len(fuera) else ""
+    figura.update_yaxes(range=[0, TOPE_PESADA])
+    if nota:                                    # el punto no se borra: queda fuera del eje y se avisa
+        figura.add_annotation(text=nota, xref="paper", yref="paper", x=0.01, y=0.98, xanchor="left", yanchor="top",
+                              showarrow=False, font=dict(size=15, color=GRIS_OSCURO))
+    figuras = [Figura("12", "Aceite en fase pesada de la primaria", f"{temporadas_texto(ctx)}; sin muestras copiadas",
+                      f"N = {numero(len(datos), 0)} muestras",
+                      "Medianas: " + ", ".join(f"{t} {e} {numero(m, 3)} %" for t, e, m in
+                                              zip(medianas["temporada"], medianas["equipo"], medianas["median"]))
+                      + "." + (f" {nota}." if nota else ""),
+                      estilizar(figura, "Aceite en fase pesada de la primaria",
+                                f"Por temporada y equipo, sin copiadas; outliers marcados. N = {numero(len(datos), 0)}"),
+                      medianas)]
+    mensual = (datos.assign(temporada=datos["temporada"].astype(str), mes=datos["fecha_hora"].map(lambda f: MESES[f.month - 1]))
+               .groupby(["temporada", "mes"])["valor"].agg(n="count", mediana="median").reset_index())
+    mensual = mensual.sort_values(["temporada", "mes"], key=lambda c: c.map(MESES.index) if c.name == "mes" else c)
+    figura = lineas(mensual, "mes", "temporada", "mediana", "Aceite en fase pesada (%, mediana)",
+                    orden_meses(mensual["mes"]), COLORES_TEMPORADA, 3)
+    # Con el eje de 0 a 3 % las líneas quedan juntas: sin etiquetas en los puntos (el valor va en el tooltip y en el
+    # Excel) y el N de cada punto en una fila por temporada debajo de cada mes, con el color de la temporada.
+    figura.update_traces(mode="lines+markers", text=None)
+    figura.update_yaxes(range=[0, TOPE_PESADA])
+    temporadas = sorted(mensual["temporada"].unique())
+    for k, temporada in enumerate(temporadas):
+        for mes, n in mensual.loc[mensual["temporada"] == temporada, ["mes", "n"]].itertuples(index=False):
+            figura.add_annotation(x=mes, y=-0.09 - 0.045 * k, xref="x", yref="paper", showarrow=False,
+                                  text=f"{temporada}: N {numero(n, 0)}", font=dict(size=14, color=COLORES_TEMPORADA[temporada]))
+    figuras.append(Figura("12b", "Aceite en fase pesada por mes", f"{temporadas_texto(ctx)}; ESE 230 (1) y (2) juntas; "
+                          "sin muestras copiadas", f"N = {numero(mensual['n'].sum(), 0)} muestras",
+                          "Mediana mensual: " + "; ".join(f"{t} {numero(s['mediana'].min(), 2)} a "
+                                                         f"{numero(s['mediana'].max(), 2)} %"
+                                                         for t, s in mensual.groupby("temporada")) + ".",
+                          estilizar(figura, "Aceite en fase pesada de las primarias por mes",
+                                    f"Mediana mensual, las dos primarias juntas, sin copiadas; N de cada punto debajo "
+                                    f"del mes. N = {numero(mensual['n'].sum(), 0)}").update_layout(
+                                        margin=dict(b=70 + 40 * len(temporadas))),   # lugar para las filas de N
+                          mensual))
+    return figuras
 
 
 def fig_13(ctx: Contexto) -> list[Figura]:
