@@ -24,12 +24,22 @@ No se usan: Hoja4, Oil per hour, Sheet3 y las tablas dinámicas.
   una muestra de 00:00–05:59 es del día de producción anterior.
 - El turno de cada muestra (laboratorio y centrífugas) sale de su hora, con `core.turnos.turno_de()`.
 - En Yields la noche lleva la fecha del día en que empezó (= el día de producción).
-- Fecha real de cada fila (misma regla que LEDESMA): si la hora retrocede respecto de la fila anterior (22:00 → 00:00) y
-  la fecha escrita no avanzó, se le suma un día. En las planillas la fecha casi siempre avanza a la medianoche
-  (fecha calendario), pero no siempre.
-- Celda de fecha vacía, con solo hora ("00:00:00"), en texto ("29-Apr-25", "26-April-25", "24-Aug-26"), "0-Jan-00", año
-  1900 o fuera de la temporada de la hoja: se toma la fecha del registro anterior (con la regla de la medianoche) y se
-  marca en `revisar`. Las fechas en texto que se pueden leer se usan, y también se marcan.
+- Fecha real de cada fila (`resolver_momentos`): se muestrea cada 1–2 h, así que un paso de 0 a 6 h desde el registro
+  anterior es normal. Criterio de mínimas correcciones: se confía en la fecha escrita y se corrige solo la fila que no
+  encaja (marcada en `revisar`):
+  - Celda sin fecha válida (vacía, solo hora "00:00:00", texto ilegible, "0-Jan-00", año 1900 u otra temporada): la del
+    registro anterior, con la regla de LEDESMA (si la hora retrocede y la fecha no avanzó, +1 día).
+  - Fecha en texto que se puede leer ("29-Apr-25", "26-April-25", "24-Aug-26"): se usa y se marca.
+  - Hacia atrás: primero la regla de la medianoche (misma fecha, hora menor → día siguiente); si no alcanza, la fecha
+    del registro anterior; si tampoco, la hora en formato de 12 horas (12:00 → 00:00, 1:00 → 13:00); si nada da un paso
+    normal, se rechaza.
+  - Salto hacia adelante: si la ronda siguiente vuelve a un momento entre el registro anterior y esta fila, es un pico
+    aislado (fecha mal escrita) y se corrige igual; si no, es una parada de planta y se respeta.
+  - La regla literal (solo la medianoche) daba ~155 choques de eBOE y hora y rechazaba el dato bueno: por eso el
+    control de secuencia. Resultado: 2025, 233 filas corregidas, 7 por formato de 12 horas, 30 sin fecha, 17
+    rechazadas por secuencia; 2026, 95, 4, 2 y 0 (más 967 fechas en texto). La última semana de 2025 (22–30/09) tiene
+    fechas inconsistentes (una fecha de plantilla repetida dos días): con la secuencia de horas el laboratorio termina
+    el 30/09 12:00, medio día después del último turno de Yields.
 
 ## 3. Laboratorio eBOE (hojas BOE y BOE 2026)
 

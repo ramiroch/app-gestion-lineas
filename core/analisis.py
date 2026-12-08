@@ -101,6 +101,14 @@ def _leer(sesion: Session, planta_id: int, tipos_punto, desde: datetime | None =
     return planta, filas
 
 
+def resultado_analisis(planta, a, calculo) -> float:
+    """Resultado de un análisis Scott: el valor reportado por la planta si no hay titulación (models.VALOR_REPORTADO,
+    por ejemplo SMNI) o, si no, calculo(planta, mL, blanco, N, g) con los datos crudos (core.calculos)."""
+    if a.es_reportado:
+        return a.valor_reportado
+    return calculo(planta, a.vol_ml, a.blanco_ml, a.normalidad, a.peso_muestra_g)
+
+
 def _a_tabla(filas: list[dict], columnas: list[str]) -> pd.DataFrame:
     tabla = pd.DataFrame(filas, columns=columnas + ["_equipo_id"])
     for columna in ("fecha_hora", "fecha_produccion"):   # fechas de pandas, también con la tabla vacía
@@ -113,7 +121,7 @@ def tabla_analisis(sesion: Session, planta_id: int, desde: datetime | None = Non
     """Una fila por análisis de fruta (entrada o salida) de los eBOE de la planta.
 
     Columnas (COLUMNAS): fecha_produccion y turno se calculan con core.turnos;
-    aceite_fruta (kg/MT) con core.calculos desde los datos crudos; rallado tal como se cargó (se
+    aceite_fruta (kg/MT) con core.calculos desde los datos crudos (o el valor reportado, resultado_analisis()); rallado tal como se cargó (se
     registra en la Salida: Ok, Poco rallada, Sobre rallada); eficiencia_par
     (fracción) va en las dos filas del par entrada/salida del mismo eBOE y la misma
     fecha_hora, y queda vacía si falta una de las dos; programa y tph salen de la lectura
@@ -133,7 +141,7 @@ def tabla_analisis(sesion: Session, planta_id: int, desde: datetime | None = Non
         fila["blanco_ml"], fila["normalidad"] = a.blanco_ml, a.normalidad
         fila["n_frutos"], fila["peso_fruta_kg"], fila["calidad"] = a.n_frutos, a.peso_fruta_kg, a.calidad
         fila["fruta"] = a.fruta
-        fila["aceite_fruta"] = aceite_en_fruta(planta, a.vol_ml, a.blanco_ml, a.normalidad, a.peso_muestra_g)
+        fila["aceite_fruta"] = resultado_analisis(planta, a, aceite_en_fruta)
         fila["revisar"] = a.revisar
     tabla = unir_plc(_a_tabla(filas, COLUMNAS), _plc(sesion, planta_id, con_plc))
     tabla["eficiencia_par"] = _eficiencias_de_pares(tabla)
@@ -163,13 +171,13 @@ def tabla_emulsion(sesion: Session, planta_id: int, desde: datetime | None = Non
 
     Columnas (COLUMNAS_EMULSION): las mismas de filtro que tabla_analisis() (fechas, turno,
     temporada, proceso, eBOE, programa), así se filtra con filtrar(); aceite_emulsion (%)
-    con core.calculos.aceite_en_emulsion desde los datos crudos; brix y ph tal como se cargaron. desde y con_plc:
+    con core.calculos.aceite_en_emulsion desde los datos crudos (o el valor reportado); brix y ph tal como se cargaron. desde y con_plc:
     como en tabla_analisis().
     """
     planta, filas = _leer(sesion, planta_id, [TIPO_EMULSION], desde, hasta)
     for fila in filas:
         a = fila.pop("_analisis")
-        fila["aceite_emulsion"] = aceite_en_emulsion(planta, a.vol_ml, a.blanco_ml, a.normalidad, a.peso_muestra_g)
+        fila["aceite_emulsion"] = resultado_analisis(planta, a, aceite_en_emulsion)
         fila["brix"], fila["ph"] = a.brix, a.ph
     tabla = unir_plc(_a_tabla(filas, COLUMNAS_EMULSION), _plc(sesion, planta_id, con_plc))
     return tabla.drop(columns="_equipo_id").sort_values(["fecha_hora", "eboe"], ignore_index=True)

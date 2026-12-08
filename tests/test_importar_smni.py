@@ -1,0 +1,158 @@
+"""Pruebas de core/importar_smni.py (planilla inventada): lectura de horas y fechas, momento real con la regla de la
+medianoche y las correcciones de secuencia, pares Entry/Exit, valor reportado, operador, verano y marcas."""
+
+from datetime import date, datetime, time, timedelta
+
+import pytest
+from openpyxl import Workbook
+from sqlalchemy import select
+
+from core.importar_ledesma import Reporte
+from core.importar_smni import (armar_pares, importar_smni, leer_fecha, leer_hora, resolver_momentos,
+                                texto_programa, unir_motivos)
+from core.models import AnalisisScott, LecturaOperacion, Proceso
+from tests.test_carga_scott import sesion  # noqa: F401  (fixture)
+from tests.test_inicio import planta  # noqa: F401  (fixture)
+
+
+def test_leer_hora():
+    assert leer_hora(time(6, 0)) == time(6, 0)
+    assert leer_hora(datetime(1900, 1, 4, 4, 0)) == time(4, 0)            # Excel tomó "4:00" como 4 días y 4 h
+    assert leer_hora(0.5) == time(12, 0)
+    for texto, hora in (("11;00", time(11, 0)), ("01:OO", time(1, 0)), ("19:-00", time(19, 0)), ("00-00", time(0, 0))):
+        assert leer_hora(texto) == hora
+    assert leer_hora("Day Shift") is None and leer_hora(None) is None
+
+
+def test_leer_fecha():
+    assert leer_fecha(datetime(2025, 4, 29), 2025) == (date(2025, 4, 29), None)
+    assert leer_fecha("29-Apr-25", 2025) == (date(2025, 4, 29), "fecha escrita como texto")
+    assert leer_fecha("26-April-25", 2025)[0] == date(2025, 4, 26)
+    for valor in (time(0, 0), "0-Jan-00", datetime(1900, 1, 23), datetime(2026, 6, 5), None):
+        assert leer_fecha(valor, 2025)[0] is None
+
+
+def _momentos(filas, temporada=2026):
+    return resolver_momentos([{"fecha": f, "hora": h} for f, h in filas], temporada)
+
+
+def test_regla_de_la_medianoche_y_fecha_del_registro_anterior():
+    r = _momentos([(datetime(2026, 5, 11), time(22, 0)), (datetime(2026, 5, 11), time(23, 0)),
+                   (datetime(2026, 5, 11), time(0, 0)),           # misma fecha, hora menor → día siguiente
+                   (time(0, 0), time(1, 0))])                     # sin fecha → la del anterior
+    assert [x["fecha_hora"] for x in r] == [datetime(2026, 5, 11, 22), datetime(2026, 5, 11, 23),
+                                            datetime(2026, 5, 12, 0), datetime(2026, 5, 12, 1)]
+    assert r[2]["nota_fecha"] is None and "registro anterior" in r[3]["nota_fecha"]
+
+
+def test_pico_aislado_se_corrige_y_parada_se_respeta():
+    r = _momentos([(datetime(2026, 5, 2), time(20, 0)), (datetime(2026, 5, 3), time(22, 0)),   # pico: era el 2/05
+                   (datetime(2026, 5, 3), time(0, 0)), (datetime(2026, 5, 6), time(8, 0)),     # parada de 3 días
+                   (datetime(2026, 5, 6), time(9, 0))])
+    assert [x["fecha_hora"] for x in r] == [datetime(2026, 5, 2, 20), datetime(2026, 5, 2, 22), datetime(2026, 5, 3, 0),
+                                            datetime(2026, 5, 6, 8), datetime(2026, 5, 6, 9)]
+    assert "fuera de secuencia" in r[1]["nota_fecha"] and r[3]["nota_fecha"] is None
+
+
+def test_medianoche_en_formato_de_12_horas_y_filas_hacia_atras():
+    r = _momentos([(datetime(2026, 5, 11), time(23, 0)), (datetime(2026, 5, 12), time(12, 0)),  # era 00:00
+                   (datetime(2026, 5, 12), time(1, 0)), (datetime(2026, 5, 9), time(3, 0)),    # fecha mal escrita
+                   (datetime(2026, 5, 12), time(4, 0)), (datetime(2026, 5, 12), time(9, 30)),
+                   (datetime(2026, 5, 10), time(20, 0))])                                      # sin arreglo posible
+    assert r[1]["fecha_hora"] == datetime(2026, 5, 12, 0) and "12 horas" in r[1]["nota_fecha"]
+    assert r[2]["fecha_hora"] == datetime(2026, 5, 12, 1)
+    assert r[3]["fecha_hora"] == datetime(2026, 5, 12, 3) and "fuera de secuencia" in r[3]["nota_fecha"]
+    assert r[4]["fecha_hora"] == datetime(2026, 5, 12, 4) and r[5]["fecha_hora"] == datetime(2026, 5, 12, 9, 30)
+    assert r[6]["fecha_hora"] is None and "fuera de secuencia" in r[6]["error"]
+
+
+def test_sin_hora_o_sin_fecha_inicial_se_rechaza():
+    r = _momentos([(None, time(6, 0)), (datetime(2026, 5, 1), None)])
+    assert "registro anterior" in r[0]["error"] and "hora" in r[1]["error"]
+
+
+def test_armar_pares_saltea_la_plantilla_vacia():
+    filas = [(5, {"muestra": "entry", "aceite": 5.1}), (6, {"muestra": "exit", "aceite": 0.6}),
+             (7, {"muestra": "entry", "aceite": None, "emulsion": " "}), (8, {"muestra": "exit", "aceite": None}),
+             (9, {"muestra": "exit", "aceite": 0.4})]
+    reporte = Reporte()
+    pares = armar_pares(filas, reporte, "BOE")
+    assert [(p["fila"], p["fila_salida"]) for p in pares] == [(5, 6)]
+    assert reporte.cantidad("rechazada") == 1                                # la Exit suelta
+
+
+def test_textos():
+    assert texto_programa(11.5) == "11,5" and texto_programa("10") == "10" and texto_programa(None) is None
+    assert unir_motivos("a", None, "a", "b") == "a; b" and unir_motivos(None) is None
+    assert len(unir_motivos("x" * 300)) == 200
+
+
+def _planilla(ruta, filas_2025, filas_2026):
+    """Hojas BOE (encabezado en la fila 4, desde la columna B) y BOE 2026 (fila 1), como la de SMNI."""
+    libro = Workbook()
+    boe = libro.active
+    boe.title = "BOE"
+    boe.append([])
+    boe.append([None, "eBOE CONTROL"])
+    boe.append([])
+    boe.append([None, "Date", "Time", "Operator", "eBOE", "Program", "MPTH", "Emulsion", "Heavy phase flow [l/h]",
+                "Sample", "Fruit sample [kg]", "Lemons in the sample", "Lemons in 10kg", "Oil content [%]",
+                "eBOE efficiency", "Observations", None, None, None, "Stream", "Oil content [%]"])
+    for fila in filas_2025:
+        boe.append([None, *fila])
+    hoja = libro.create_sheet("BOE 2026")
+    hoja.append(["Date", "Time", "Operator", "eBOE", "Program", "MTPH", "Bucket Weight [kg]", "Emulsion", "pH",
+                 "Heavy phase flow [l/h]", "Sample", "Lemons in 10kg", "Oil Content [%]", "eBOE Efficiency"])
+    for fila in filas_2026:
+        hoja.append(fila)
+    libro.save(ruta)
+    return ruta
+
+
+def test_importar_carga_valor_reportado_operador_verano_y_marcas(sesion, planta, tmp_path):  # noqa: F811
+    d25 = datetime(2025, 5, 3)
+    filas_2025 = [
+        [d25, time(6, 0), "matthews", 1, 10, 15, 0.9, 4500, "Entry", None, None, 50, 5.0, 0.9],
+        [d25, time(6, 0), None, None, None, None, None, None, "Exit", None, None, 52, 0.5],
+        [d25, time(6, 0), "matthews", 2, 11.5, 14, None, 800, "Entry", None, None, 120, 12.0],   # fuera de rango
+        [d25, time(6, 0), None, None, None, None, None, None, "Exit", None, None, 61, 0.7],
+        [d25, time(8, 0), None, 1, None, None, None, None, "Entry"],                               # plantilla vacía
+        [d25, time(8, 0), None, None, None, None, None, None, "Exit"],
+    ]
+    filas_2026 = [
+        [datetime(2026, 1, 23), time(10, 0), "BEN", 1, 10, 10, 14, 0.44, 0.44, 4500, "Entry", 60, 4.85],  # verano
+        [datetime(2026, 1, 23), time(10, 0), None, None, None, None, None, None, None, None, "Exit", 61, 0.47],
+        ["24-Aug-26", time(5, 0), "SIPHO", 2, 9, 12, 11, 0.8, 3.9, 5000, "Entry", 55, "6.51"],
+        ["24-Aug-26", time(5, 0), None, None, None, None, None, None, None, None, "Exit", 56, 0.6],
+    ]
+    resumen, reporte, cuentas = importar_smni(sesion, _planilla(tmp_path / "smni.xlsx", filas_2025, filas_2026),
+                                              planta=planta.nombre)
+    assert cuentas == {"BOE": {"pares": 2, "rechazados": 0}, "BOE 2026": {"pares": 2, "rechazados": 0}}
+    analisis = sesion.scalars(select(AnalisisScott)).all()
+    assert len(analisis) == 11 and all(a.es_reportado and a.analista is None for a in analisis)
+    entrada = next(a for a in analisis if a.valor_reportado == 5.0)
+    assert (entrada.peso_fruta_kg, entrada.n_frutos, entrada.fruta) == (10, 50, "Limón")
+    fuera = next(a for a in analisis if a.valor_reportado == 12.0)
+    assert "entrada 12 kg/MT fuera de 3–10" in fuera.revisar and "limones" in fuera.revisar and "caudal" in fuera.revisar
+    assert fuera.n_frutos is None or fuera.n_frutos == 120
+    emulsion = next(a for a in analisis if a.valor_reportado == 0.44)
+    assert emulsion.ph == 0.44 and "posible copia" in emulsion.revisar
+    texto = next(a for a in analisis if a.valor_reportado == 6.51)
+    assert texto.fecha_hora == datetime(2026, 8, 24, 5) and "como texto" in texto.revisar
+    lectura = sesion.scalars(select(LecturaOperacion).where(LecturaOperacion.programa == "11,5")).one()
+    assert (lectura.operador, lectura.tph, lectura.caudal_fase_pesada) == ("Matthews", 14, 0.8)
+    verano = sesion.scalars(select(Proceso).where(Proceso.etiqueta == "verano 2026")).one()
+    assert verano.en_comparaciones is False and verano.temporada == 2026
+    assert sesion.scalars(select(Proceso).where(Proceso.temporada == 2025)).one().en_comparaciones is True
+    otra = importar_smni(sesion, tmp_path / "smni.xlsx", planta=planta.nombre)[0]          # se puede correr de nuevo
+    assert otra["AnalisisScott"]["creados"] == 0 and otra["AnalisisScott"]["actualizados"] == 11
+
+
+def test_sin_planta_error_claro(sesion):  # noqa: F811
+    with pytest.raises(ValueError, match="Importá primero los datos maestros"):
+        importar_smni(sesion, "no_importa.xlsx", planta="No existe")
+
+
+def test_paso_maximo_por_defecto():
+    from core.importar_smni import PASO_MAXIMO
+    assert PASO_MAXIMO == timedelta(hours=6)
