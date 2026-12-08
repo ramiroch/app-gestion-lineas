@@ -4,6 +4,8 @@ Los cálculos los piden con parametros_planta(): si falta alguno, se corta con u
 error claro en lugar de calcular con un valor inventado.
 """
 
+import math
+import re
 from datetime import time
 
 from sqlalchemy.orm import Session
@@ -28,6 +30,8 @@ DESCRIPCION_PARAMETROS = {
     "caudal_aspersores_lh": "el agua de los aspersores (L/h)",
     "eficiencia_ref_rango_pct": "la eficiencia de referencia del rango de fase pesada (%)",
     "tolerancia_calibre_pct": "la tolerancia de calibre entre entrada y salida (%)",
+    "grupos_programa": "los grupos de programa",
+    "cortes_mtph": "los cortes de MTPH",
 }
 
 
@@ -50,6 +54,66 @@ def leer_horas_rondas(texto: str) -> list[time]:
 
 class ParametrosIncompletos(ValueError):
     """La planta no tiene definidos (o tiene mal) sus parámetros de cálculo."""
+
+
+def _numero_de_texto(texto: str) -> float:
+    """"9,5" → 9.5; "11" → 11.0. Error claro si no es un número."""
+    try:
+        return float(texto.strip().replace(",", "."))
+    except ValueError:
+        raise ValueError(f'"{texto.strip()}" no es un número.') from None
+
+
+def leer_cortes_mtph(texto: str) -> list[float]:
+    """"11, 13, 15" → [11.0, 13.0, 15.0]: límites de los rangos de MTPH (≤ 11, 11–13, 13–15, > 15).
+
+    Separados por ";" o por coma y espacio (la coma sin espacio es la decimal: "11,5"). Tienen que ir de menor a mayor.
+    """
+    partes = [p for p in re.split(r";|,\s+", str(texto or "")) if p.strip()]
+    if not partes:
+        raise ValueError("Los cortes de MTPH están vacíos.")
+    cortes = [_numero_de_texto(p) for p in partes]
+    if any(b <= a for a, b in zip(cortes, cortes[1:])):
+        raise ValueError(f"Los cortes de MTPH tienen que ir de menor a mayor (dice {texto}).")
+    return cortes
+
+
+def _valor_programa(texto: str) -> tuple[str, float]:
+    """"N3" → ("N", 3); "9,5" → ("número", 9.5)."""
+    texto = texto.strip()
+    if texto[:1].upper() == "N":
+        return "N", _numero_de_texto(texto[1:])
+    return "número", _numero_de_texto(texto)
+
+
+def leer_grupos_programa(texto: str) -> list[dict]:
+    """"N0–N3; N4–N5; N6–N9" o "≤ 9; 9,5–10,5; ≥ 11" → [{etiqueta, tipo, desde, hasta}], en orden.
+
+    Grupos separados por ";": "a–b" (o "a-b"), "≤ a" o "≥ a". tipo: "N" (programas N0–N9) o "número" (programas
+    numéricos, como los de limón); todos los grupos son del mismo tipo (nunca se mezclan). desde/hasta inclusive
+    (−∞ y ∞ en "≤" y "≥"). La etiqueta es el texto del grupo tal cual (es lo que se muestra). Los grupos no se pueden
+    pisar y van de menor a mayor.
+    """
+    grupos = []
+    for parte in [p.strip() for p in str(texto or "").split(";") if p.strip()]:
+        if parte[0] in "≤≥":
+            tipo, valor = _valor_programa(parte[1:])
+            desde, hasta = (-math.inf, valor) if parte[0] == "≤" else (valor, math.inf)
+        else:
+            extremos = re.split(r"\s*[–-]\s*", parte)
+            if len(extremos) != 2:
+                raise ValueError(f'Grupo de programa "{parte}" no válido: usá "a–b", "≤ a" o "≥ a".')
+            (tipo, desde), (tipo_hasta, hasta) = (_valor_programa(e) for e in extremos)
+            if tipo != tipo_hasta or hasta < desde:
+                raise ValueError(f'Grupo de programa "{parte}" no válido.')
+        grupos.append({"etiqueta": parte, "tipo": tipo, "desde": desde, "hasta": hasta})
+    if not grupos:
+        raise ValueError("Los grupos de programa están vacíos.")
+    if len({g["tipo"] for g in grupos}) > 1:
+        raise ValueError("Los grupos de programa mezclan programas N y numéricos.")
+    if any(b["desde"] <= a["hasta"] for a, b in zip(grupos, grupos[1:])):
+        raise ValueError(f"Los grupos de programa se pisan o no van de menor a mayor (dice {texto}).")
+    return grupos
 
 
 def parametros_planta(sesion: Session, planta_id: int, requeridos: list[str] | None = None) -> dict:

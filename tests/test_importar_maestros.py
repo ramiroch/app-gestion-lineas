@@ -26,11 +26,12 @@ PLANILLA_BASE = {
          "factor_aceite_emulsion", "hora_inicio_dia", "observaciones", "sigla", "blanco_centrifugas_ml",
          "umbral_paralelo_lh", "turnos_fin_episodio", "turnos_para_alertar", "sigma_alerta_inmediata", "horas_rondas",
          "tolerancia_fp_verde_pct", "tolerancia_fp_amarillo_pct", "omega_licor_objetivo_pct", "omega_fp_pct",
-         "caudal_aspersores_lh", "tolerancia_calibre_pct", "mostrar_personas", "eficiencia_ref_rango_pct"],
+         "caudal_aspersores_lh", "tolerancia_calibre_pct", "mostrar_personas", "eficiencia_ref_rango_pct",
+         "grupos_programa", "cortes_mtph"],
         ["CLIENTE A", "Planta Norte", "Argentina", 0.3, 68.0, 3.4, time(6, 0), "nota", "NOR", 0.1, 17000, 3, 2, 4,
-         "5:10; 07:10", 10, 20, 0.8, 0.12, 300, 6, "sí", 85],
+         "5:10; 07:10", 10, 20, 0.8, 0.12, 300, 6, "sí", 85, "≤ 9; 9,5–10,5; ≥ 11", "11, 13, 15"],
         ["CLIENTE B", "Planta Sur", "Uruguay", None, None, None, None, None, "SUR", None, None, None, None, None, None,
-         None, None, None, None, None, None, None, None],
+         None, None, None, None, None, None, None, None, None, None],
     ],
     "Turno": [
         ["cliente", "planta", "nombre", "hora_inicio", "hora_fin"],
@@ -49,7 +50,7 @@ PLANILLA_BASE = {
     "Equipo": [
         ["cliente", "planta", "linea", "nombre", "tipo", "numero", "modelo", "serie_mc",
          "numero_serie", "codigo_activo_mc", "numero_activo_fijo", "estado", "observaciones",
-         "codigo", "volumen_descarga_l", "destino_fase_pesada"],
+         "codigo", "volumen_descarga_l", "destino_fase_pesada", "nota_volumen_descarga"],
         ["CLIENTE A", "Planta Norte", "Línea 1", "BOE N°1", "BOE", 1, "6107E", None,
          "6107E-001", None, 100, "Operativo", None, "NOR-BOE-01", None],
         ["CLIENTE A", "Planta Norte", "Línea 1", "BOE N°2", "BOE", 2, None, None,
@@ -214,6 +215,7 @@ def test_celdas_vacias_quedan_vacias(sesion, datos, tmp_path):
     assert (norte.omega_licor_objetivo_pct, norte.omega_fp_pct, norte.caudal_aspersores_lh,
             norte.tolerancia_calibre_pct, norte.mostrar_personas, norte.eficiencia_ref_rango_pct) == (0.8, 0.12, 300,
                                                                                                     6, True, 85)
+    assert (norte.grupos_programa, norte.cortes_mtph, sur.grupos_programa) == ("≤ 9; 9,5–10,5; ≥ 11", "11, 13, 15", None)
     assert (sur.blanco_ml, sur.factor_aceite_fruta, sur.factor_aceite_emulsion,
             sur.hora_inicio_dia, sur.blanco_centrifugas_ml, sur.omega_licor_objetivo_pct) == (None,) * 6   # vacíos
     assert sur.mostrar_personas is False                                       # vacío = no
@@ -323,3 +325,9 @@ def test_texto_resumen():
     texto = texto_resumen(resumen, [("Linea", 4, "x")], [], "reporte.csv")
     assert "2 creados" in texto and "1 actualizados" in texto
     assert "Errores: 1 · Avisos: 0 (detalle en reporte.csv)" in texto
+
+
+def test_grupos_de_programa_mal_escritos_van_al_reporte(sesion, datos, tmp_path):
+    datos["Planta"][1][23] = "≤ 9; 8–10"                                  # se pisan
+    _, errores, _ = importar_maestros(sesion, escribir_planilla(tmp_path / "m.xlsx", datos))
+    assert any("Grupos de programa" in e[2] and "se pisan" in e[2] for e in errores)

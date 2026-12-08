@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from core.crear_base import crear_tablas
 from core.db import crear_motor, crear_sesion
-from core.parametros import leer_horas_rondas
+from core.parametros import leer_cortes_mtph, leer_grupos_programa, leer_horas_rondas
 from core.models import (DESTINOS_FASE_PESADA, ESTADOS_EQUIPO, LADOS_CAPACIDAD, Cliente, Equipo, Linea, Planta, PuntoMuestreo,
                          RangoReferencia, Turno)
 
@@ -40,12 +40,12 @@ COLUMNAS = {
                "umbral_paralelo_lh", "turnos_fin_episodio", "turnos_para_alertar", "sigma_alerta_inmediata",
                "horas_rondas", "tolerancia_fp_verde_pct", "tolerancia_fp_amarillo_pct", "omega_licor_objetivo_pct",
                "omega_fp_pct", "caudal_aspersores_lh", "tolerancia_calibre_pct", "mostrar_personas",
-               "eficiencia_ref_rango_pct"],
+               "eficiencia_ref_rango_pct", "grupos_programa", "cortes_mtph"],
     "Turno": ["cliente", "planta", "nombre", "hora_inicio", "hora_fin"],
     "Linea": ["cliente", "planta", "nombre"],
     "Equipo": ["codigo", "cliente", "planta", "linea", "nombre", "tipo", "numero", "modelo",
                "serie_mc", "numero_serie", "codigo_activo_mc", "numero_activo_fijo", "estado",
-               "volumen_descarga_l", "destino_fase_pesada"],
+               "volumen_descarga_l", "destino_fase_pesada", "nota_volumen_descarga"],
     "PuntoMuestreo": ["cliente", "planta", "equipo (codigo)", "tipo", "nombre"],
     "RangoReferencia": ["planta", "variable", "punto o equipo", "fruta", "minimo", "maximo",
                         "unidad", "fuente", "genera_alerta", "lado_capacidad"],
@@ -165,6 +165,18 @@ def _horas_rondas(valor) -> str | None:
     return ", ".join(f"{h:%H:%M}" for h in leer_horas_rondas(str(valor)))
 
 
+def _texto_validado(valor, leer, que: str) -> str | None:
+    """Texto de un parámetro con formato (grupos de programa, cortes de MTPH), tal cual; vacío queda vacío. Error
+    claro si no se puede leer."""
+    if valor is None or not str(valor).strip():
+        return None
+    try:
+        leer(str(valor))
+    except ValueError as error:
+        raise ErrorFila(f"{que}: {error}") from None
+    return str(valor).strip()
+
+
 def _hora(datos: dict, columna: str) -> time | None:
     """Convierte a hora. Acepta una hora de Excel o un texto como "05:00"."""
     valor = datos.get(columna)
@@ -244,6 +256,8 @@ def _fila_planta(sesion: Session, datos: dict):
         "eficiencia_ref_rango_pct": _numero(datos, "eficiencia_ref_rango_pct"),
         "tolerancia_calibre_pct": _numero(datos, "tolerancia_calibre_pct"),
         "mostrar_personas": _si_no(datos["mostrar_personas"], por_defecto=False),
+        "grupos_programa": _texto_validado(datos["grupos_programa"], leer_grupos_programa, "Grupos de programa"),
+        "cortes_mtph": _texto_validado(datos["cortes_mtph"], leer_cortes_mtph, "Cortes de MTPH"),
     }
     return _buscar(cliente.plantas, nombre=campos["nombre"]), campos
 
@@ -298,6 +312,7 @@ def _fila_equipo(sesion: Session, datos: dict):
         "numero_activo_fijo": _texto(datos["numero_activo_fijo"]),
         "volumen_descarga_l": volumen,
         "destino_fase_pesada": destino,
+        "nota_volumen_descarga": _texto(datos["nota_volumen_descarga"]),
     }
     existente = sesion.scalars(select(Equipo).where(Equipo.codigo == campos["codigo"])).first()
     return existente, campos
