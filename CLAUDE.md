@@ -60,6 +60,16 @@ Sistema de gestión para las líneas de aceite y jugo de los clientes de Brown. 
   - 2026 completa (hasta el 06/11) viene de "Control eBOE Naranja 26 RML 05.xlsm" y "Control de CENTRIFUGAS Naranja 26.xlsx", formato 2026.
 - En la hoja BOE, la columna **Fecha es la fecha de producción**: una muestra de 00:00–04:59 se tomó el día siguiente. `core/importar_ledesma.py` arma la fecha_hora real comparando con la fila anterior del mismo proceso, día y temporada (los procesos se renumeran cada temporada).
 
+### Planta SMNI (segunda planta, limón, Sudáfrica; detalle en `docs/mapeo_smni.md`)
+- Se suma por etapas sin cambiar ningún número de LEDESMA: `scripts/regresion_ledesma.py --guardar` sacó la foto (data/regresion/ledesma.json: informe de cierre, tarjetas del Inicio, límites, alertas y conteos) y `tests/test_regresion_ledesma.py` la compara al final de cada etapa (se saltea sin foto o sin base).
+- 2 eBOE (1 = fruta chica con miniBOE, 2 = fruta grande), primaria GEA 750 (y Alfa Laval 450 de respaldo), pulidora. Turnos M 06:00–17:59 y N 18:00–05:59; día de producción desde las 06:00; regla de fecha de LEDESMA.
+- El laboratorio manda el resultado, no los crudos: `AnalisisScott.valor_reportado` (kg/MT en fruta, % en emulsión), crudos y analista vacíos ("valor reportado", `VALOR_REPORTADO`). Un análisis tiene los 4 crudos o el valor reportado. "Operator" de la planilla = operador del eBOE (`LecturaOperacion.operador`); el analista no se registra.
+- Fruta de verano ene–feb 2026: `Proceso.etiqueta` "verano 2026" y `en_comparaciones` = no (fuera de comparaciones, botones de temporada y límites por defecto; se ve eligiendo esas fechas).
+- Paradas (hoja DT): tabla `ParadaPlanta` (día, minutos sin procesar, motivo de MOTIVOS_PARADA y el texto original).
+- Volumen por descarga de GEA 750 y Alfa Laval 450: 16 L, "supuesto de la planilla, a confirmar con el fabricante" (`Equipo.nota_volumen_descarga`).
+- Parámetros de planta nuevos (también de LEDESMA): `grupos_programa` (texto, "≤ 9; 9,5–10,5; ≥ 11") y `cortes_mtph` ("11, 13, 15"); sin valor por defecto.
+- `python -m core.crear_base` ahora también hace opcionales las columnas que el modelo acepta vacías (`hacer_opcionales`: PostgreSQL DROP NOT NULL; SQLite rearma la tabla, sin perder datos).
+
 ### Datos maestros
 - Única fuente: `data/maestros_clientes.xlsx`. Se cargan con `python -m core.importar_maestros` (se puede correr muchas veces; las filas con error van a `data/reporte_maestros.csv`).
 - Cada equipo se identifica por su `codigo` (SIGLA_PLANTA-TIPO-NN, por ejemplo LED-BOE-01), único y que **nunca cambia**.
@@ -158,6 +168,7 @@ python -m core.importar_ledesma --archivo "data/historico/Control eBOE Naranja 2
 python -m core.importar_centrifugas --archivo "data/historico/Control de CENTRIFUGAS Naranja 26.xlsx" --formato 2026 --solo-nuevos --simular
 streamlit run app/app.py        # abrir la app
 python scripts/exportar_reunion.py --con-nombres   # figuras de la reunión de cierre (sin el flag: anonimizado)
+python scripts/regresion_ledesma.py              # compara LEDESMA contra la foto (--guardar: la saca de nuevo)
 python -m core.copia_prueba      # copia data/app.db a data/app_prueba.db (modo prueba)
 $env:APP_DB = "data\app_prueba.db"; streamlit run app/app.py --client.toolbarMode=developer   # modo prueba (PowerShell): cartel en todas las páginas y menú de desarrollador
 pytest                          # correr las pruebas

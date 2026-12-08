@@ -30,6 +30,9 @@ ORIGENES_CARGA = ("importación", "app")
 ACCIONES_CAMBIO = ("edición", "borrado", "restaurado", "hora", "estado", "seguimiento")
 CATEGORIAS_CAMBIO_OPERATIVO = ("programa", "agua/fase pesada", "centrífugas", "mantenimiento", "fruta", "otro")
 ORIGENES_CAMBIO_OPERATIVO = ("informado por planta", "detectado en datos")
+# Motivo de una parada de planta (hoja DT de SMNI: columna CIP). "sin CIP" = la planilla dice NO.
+MOTIVOS_PARADA = ("CIP general", "limpieza de centrífugas", "fin de temporada", "sin CIP")
+VALOR_REPORTADO = "valor reportado"        # resultado anotado por la planta, sin los datos crudos de la titulación
 
 
 class Base(DeclarativeBase):
@@ -112,6 +115,9 @@ class Planta(Base):
       cual se avisa que pueden no ser comparables (core.muestreo).
     - mostrar_personas: si se muestran los análisis por operador y químico (Sistema › Equipos de trabajo). No es un
       parámetro de cálculo: vacío = no.
+    - grupos_programa: cómo se agrupan los programas en los modelos (core.efectos), como texto: "N0–N3; N4–N5; N6–N9"
+      (programas N) o "≤ 9; 9,5–10,5; ≥ 11" (programas numéricos). Vacío = a definir: el modelo va sin el programa.
+    - cortes_mtph: límites de los rangos de MTPH de los modelos, como texto ("11, 12, 13, 14" → ≤ 11, 11–12, …, > 14).
     """
 
     __tablename__ = "planta"
@@ -138,6 +144,8 @@ class Planta(Base):
     eficiencia_ref_rango_pct: Mapped[float | None] = mapped_column(Float)
     tolerancia_calibre_pct: Mapped[float | None] = mapped_column(Float)
     mostrar_personas: Mapped[bool | None] = mapped_column(Boolean)
+    grupos_programa: Mapped[str | None] = mapped_column(String(100))
+    cortes_mtph: Mapped[str | None] = mapped_column(String(100))
 
     cliente: Mapped["Cliente"] = relationship(back_populates="plantas")
     lineas: Mapped[list["Linea"]] = relationship(back_populates="planta")
@@ -171,6 +179,8 @@ class Equipo(Base):
     de sólidos del tambor). Vacío = a definir: sin él no se calcula la pérdida en descarga.
     destino_fase_pesada: solo centrífugas; adónde va su fase pesada (uno de DESTINOS_FASE_PESADA). El
     aceite de la fase pesada es pérdida del proceso solo si va al canal.
+    nota_volumen_descarga: de dónde sale el volumen por descarga (por ejemplo, "supuesto de la planilla, a confirmar
+    con el fabricante"); se muestra junto al volumen.
     """
 
     __tablename__ = "equipo"
@@ -190,6 +200,7 @@ class Equipo(Base):
     numero_activo_fijo: Mapped[str | None] = mapped_column(String(50))
     volumen_descarga_l: Mapped[float | None] = mapped_column(Float)
     destino_fase_pesada: Mapped[str | None] = mapped_column(String(30))
+    nota_volumen_descarga: Mapped[str | None] = mapped_column(String(200))
 
     linea: Mapped["Linea"] = relationship(back_populates="equipos")
     puntos_muestreo: Mapped[list["PuntoMuestreo"]] = relationship(back_populates="equipo")
@@ -297,7 +308,12 @@ class Turno(Base):
 
 
 class Proceso(Base):
-    """Proceso (corrida de producción) de una planta, numerado dentro de cada temporada."""
+    """Proceso (corrida de producción) de una planta, numerado dentro de cada temporada.
+
+    etiqueta: nombre del proceso cuando no es una corrida común (por ejemplo "verano 2026": fruta de verano de
+    ene–feb, con la temporada 2026). en_comparaciones: False = sus datos quedan fuera de las comparaciones, de los
+    botones de temporada y de los límites por defecto; se ven solo eligiendo esas fechas. Vacío = sí.
+    """
 
     __tablename__ = "proceso"
     __table_args__ = (UniqueConstraint("planta_id", "temporada", "numero"),)
@@ -306,18 +322,23 @@ class Proceso(Base):
     planta_id: Mapped[int] = mapped_column(ForeignKey("planta.id"))
     numero: Mapped[int]
     temporada: Mapped[int]  # año, por ejemplo 2025
+    etiqueta: Mapped[str | None] = mapped_column(String(30))
+    en_comparaciones: Mapped[bool | None] = mapped_column(Boolean, default=True)
 
     planta: Mapped["Planta"] = relationship(back_populates="procesos")
     analisis: Mapped[list["AnalisisScott"]] = relationship(back_populates="proceso")
 
 
 class AnalisisScott(Auditoria, Base):
-    """Análisis de aceite por titulación Scott: solo datos crudos, nunca el resultado.
+    """Análisis de aceite por titulación Scott: los datos crudos y, de ellos, el resultado.
 
     El resultado se calcula: (vol_ml − blanco_ml) × normalidad × factor / peso_muestra_g,
     con el factor de la planta según el punto (fruta en kg/MT o emulsión en %).
     Datos crudos: peso_muestra_g (g), vol_ml (mL de titulante), blanco_ml (mL),
     normalidad (N del BrO3, ≈ 0,100 en fruta de entrada y ≈ 0,010 en salida).
+    valor_reportado: solo cuando la planta no manda los crudos (por ejemplo SMNI): el resultado que anotó la planta
+    (kg/MT en fruta, % en emulsión), que se usa tal cual (VALOR_REPORTADO). Hay que tener los 4 crudos o el valor
+    reportado. analista: quién analizó; vacío si la planilla no lo registra.
     Opcionales de fruta: peso_fruta_kg, n_frutos, calidad, rallado.
     Opcionales de emulsión: ph, brix (°Brix), solidos_centrifugables (%).
     revisar: motivos para revisar el análisis, separados por "; " (por ejemplo, entrada repetida en varios eBOE);
@@ -332,12 +353,13 @@ class AnalisisScott(Auditoria, Base):
     punto_muestreo_id: Mapped[int] = mapped_column(ForeignKey("punto_muestreo.id"))
     fecha_hora: Mapped[datetime] = mapped_column(DateTime)
     proceso_id: Mapped[int] = mapped_column(ForeignKey("proceso.id"))
-    analista: Mapped[str] = mapped_column(String(100))
+    analista: Mapped[str | None] = mapped_column(String(100))
     fruta: Mapped[str | None] = mapped_column(String(50))  # especie, por ejemplo "N Val S/R"
-    peso_muestra_g: Mapped[float] = mapped_column(Float)
-    vol_ml: Mapped[float] = mapped_column(Float)
-    blanco_ml: Mapped[float] = mapped_column(Float)
-    normalidad: Mapped[float] = mapped_column(Float)
+    peso_muestra_g: Mapped[float | None] = mapped_column(Float)
+    vol_ml: Mapped[float | None] = mapped_column(Float)
+    blanco_ml: Mapped[float | None] = mapped_column(Float)
+    normalidad: Mapped[float | None] = mapped_column(Float)
+    valor_reportado: Mapped[float | None] = mapped_column(Float)
     peso_fruta_kg: Mapped[float | None] = mapped_column(Float)
     n_frutos: Mapped[int | None]
     calidad: Mapped[str | None] = mapped_column(String(50))  # Firme, Blanda, Podrido, Partida
@@ -357,9 +379,15 @@ class AnalisisScott(Auditoria, Base):
     def validar_positivos(self, clave, valor):
         return _mayor_que_cero(clave, valor)
 
-    @validates("vol_ml", "blanco_ml", "n_frutos", "brix", "solidos_centrifugables")
+    @validates("vol_ml", "blanco_ml", "n_frutos", "brix", "solidos_centrifugables", "valor_reportado")
     def validar_no_negativos(self, clave, valor):
         return _no_negativo(clave, valor)
+
+    @property
+    def es_reportado(self) -> bool:
+        """True si el resultado es el valor reportado por la planta (no hay titulación con sus crudos)."""
+        return self.valor_reportado is not None and None in (self.peso_muestra_g, self.vol_ml, self.blanco_ml,
+                                                             self.normalidad)
 
     @validates("ph")
     def validar_ph(self, clave, valor):
@@ -845,4 +873,40 @@ class CambioOperativo(Base):
     def validar_origen(self, clave, valor):
         if valor is not None and valor not in ORIGENES_CAMBIO_OPERATIVO:
             raise ValueError(f'Origen "{valor}" no válido. Usá uno de: {", ".join(ORIGENES_CAMBIO_OPERATIVO)}.')
+        return valor
+
+
+class ParadaPlanta(Base):
+    """Tiempo sin procesar de una planta en un día de producción, con su motivo (hoja DT de SMNI).
+
+    minutos: tiempo sin procesar del día (la planilla lo anota como hh:mm). motivo: uno de MOTIVOS_PARADA, o vacío si
+    la planilla no lo dice; texto_motivo: lo que dice la planilla tal cual ("YES", "CENTRIFUGE"…). Único por planta y
+    día. origen: archivo, hoja y fila (texto_origen()).
+    """
+
+    __tablename__ = "parada_planta"
+    __table_args__ = (UniqueConstraint("planta_id", "fecha_produccion"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    planta_id: Mapped[int] = mapped_column(ForeignKey("planta.id"))
+    fecha_produccion: Mapped[date] = mapped_column(Date)
+    minutos: Mapped[float | None] = mapped_column(Float)
+    motivo: Mapped[str | None] = mapped_column(String(30))
+    texto_motivo: Mapped[str | None] = mapped_column(String(50))
+    cargado_por: Mapped[str] = mapped_column(String(100))
+    cargado_en: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    origen: Mapped[str | None] = mapped_column(String(300))
+
+    planta: Mapped["Planta"] = relationship()
+
+    @validates("minutos")
+    def validar_minutos(self, clave, valor):
+        if valor is not None and not 0 <= valor <= 24 * 60:
+            raise ValueError(f'"minutos" tiene que estar entre 0 y 1440 (dice {valor}).')
+        return valor
+
+    @validates("motivo")
+    def validar_motivo(self, clave, valor):
+        if valor is not None and valor not in MOTIVOS_PARADA:
+            raise ValueError(f'Motivo de parada "{valor}" no válido. Usá uno de: {", ".join(MOTIVOS_PARADA)}.')
         return valor
