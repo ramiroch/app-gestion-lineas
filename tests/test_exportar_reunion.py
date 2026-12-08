@@ -1,6 +1,6 @@
 """Prueba de privacidad de scripts/exportar_reunion.py (nombres inventados): sin --con-nombres no aparece ningún
-nombre de operador o químico en ningún archivo; con el flag, solo en los de las figuras de personas (19d, 20b y 20c),
-nunca en indice.md ni en resumen.json."""
+nombre de operador o químico en ningún archivo; con el flag, solo en los de las figuras de personas (19d, 19g, 19k,
+19m, 20b y 20c), nunca en indice.md ni en resumen.json."""
 
 import importlib.util
 import zipfile
@@ -67,5 +67,7 @@ def test_nombres_solo_con_el_flag_y_solo_en_las_figuras_de_personas(base_con_per
         assert any(f.codigo == "20b" and f.motivo is None for f in figuras)       # la figura está, anonimizada
         assert "Operador A" in _texto(next(a for a in archivos if a.name.startswith("20b") and a.suffix == ".xlsx"))
     else:
-        assert con_nombre and all(n.startswith(("19d", "20b", "20c")) for n in con_nombre)
+        modulo = _modulo()
+        assert con_nombre and all(n.startswith(modulo.PERSONAS) for n in con_nombre)
+        assert set(modulo.PERSONAS) == {"19d", "19g", "19k", "19m", "20b", "20c"}
         assert any(n.startswith("20b") for n in con_nombre)

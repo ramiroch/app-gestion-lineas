@@ -42,7 +42,7 @@ from sqlalchemy import select  # noqa: E402
 
 from core.analisis import Filtros, pares_con_emulsion, tabla_analisis, tabla_emulsion  # noqa: E402
 from core.analisis_centrifugas import (ORDEN_EQUIPOS, PRIMARIA, SECUNDARIA, VARIABLES as VARIABLES_CEN,  # noqa: E402
-                                       balance_por_muestreo, caudal_nominal_primaria, por_muestreo,
+                                       balance_por_muestreo, para_revisar, caudal_nominal_primaria, por_muestreo,
                                        primarias_por_turno, rangos_centrifugas, resumen_temporadas, tabla_muestras,
                                        valores_por_variable)
 from core.cambios_operativos import listar_cambios, marcas  # noqa: E402
@@ -64,6 +64,12 @@ from core.formato import con_signo, numero, texto_p  # noqa: E402
 from core.gestion_alertas import listar_alertas  # noqa: E402
 from core.indicadores import resumen_eboe_por_temporada  # noqa: E402
 from core.inicio import TEMPORADAS_BRIX_SIN_VERIFICAR, cargar_flowsheet, datos_flowsheet, temporadas_con_datos  # noqa: E402
+from core.laboratorio import (ERROR_MAXIMO_PCT, VOL_MAXIMO_ML, agregar_ml_por_g, carta_normalidad,  # noqa: E402
+                              comparar_analistas, comparar_formas, error_de_lectura, forma_de_pesar,
+                              frase_gramaje,
+                              gramaje_vs_resultado, muestras_vol_alto, normalidad_diaria, periodos_misma_normalidad,
+                              porcentaje_fijo, precision_titulacion, preferencia_digitos, referencia_planta,
+                              repetidas_por_mes)
 from core.mensual import (cajas_por_mes, eficiencia_eboe_planta_por_mes, eficiencia_proceso_por_mes,  # noqa: E402
                           eje_de_meses, etiqueta_mes, mes_de, por_mes_y_eboe)
 from core.models import Planta  # noqa: E402
@@ -89,7 +95,7 @@ COLORES_EBOE = {"eBOE 1": OXIDO, "eBOE 2": NARANJA_SUAVE, "eBOE 3": GRIS_OSCURO}
 COLORES = {**COLORES_TEMPORADA, **COLORES_EBOE}
 COLORES_ETAPA = {"eBOE": VERDE, "Primaria": NARANJA, "Proceso (tambor)": OXIDO}
 ANCHO, ALTO, ESCALA = 1600, 900, 2
-PERSONAS = ("19d", "20b", "20c")               # las únicas figuras que pueden llevar nombres (con --con-nombres)
+PERSONAS = ("19d", "19g", "19k", "19m", "20b", "20c")   # las únicas figuras que pueden llevar nombres (--con-nombres)
 MESES = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
 SIN_REPETIDAS = "sin entradas repetidas"
 
@@ -263,6 +269,15 @@ class Contexto:
             datos = datos_primaria(self.balance, self.personas)
             return datos if self.con_nombres else anonimizar(datos, ["analista", "operador_centrifugas"])
         return self.una("primaria_personas", armar)
+
+    def laboratorio(self, con_nombres: bool) -> pd.DataFrame:
+        """Análisis de fruta con mL/g y forma de pesar (como la página Laboratorio). Con con_nombres=False el químico
+        va anonimizado: las figuras que no son de personas lo usan siempre así (ni en el tooltip hay nombres)."""
+        def armar(nombres):
+            datos = agregar_ml_por_g(self.fruta)
+            datos = datos.assign(forma=forma_de_pesar(datos))
+            return datos if nombres else anonimizar(datos, ["analista"])
+        return self.una(f"laboratorio_{con_nombres}", lambda: armar(con_nombres))
 
     def cambios_de(self, temporada) -> pd.DataFrame:
         desde, hasta = self.temporadas[int(temporada)]
@@ -934,6 +949,211 @@ def fig_19d(ctx: Contexto) -> list[Figura]:
                    larga.merge(lectura[["quimico", "lectura"]], on="quimico"))]
 
 
+def _partes(ctx: Contexto, partes: list) -> list[Figura]:
+    """Arma cada figura por separado: si una no tiene datos, las otras salen (queda "no generada" con su motivo)."""
+    figuras = []
+    for codigo, titulo, armar in partes:
+        try:
+            figuras.append(armar())
+        except (ValueError, KeyError) as error:
+            figuras.append(Figura(codigo, titulo, motivo=f"{type(error).__name__}: {error}"))
+    return figuras
+
+
+def fig_19lab(ctx: Contexto) -> list[Figura]:
+    """Confiabilidad del laboratorio (página Laboratorio y las muestras marcadas de centrífugas): 19e a 19p."""
+    anonimo = ctx.laboratorio(False)
+    t = ctx.actual
+    actual = ctx.de(anonimo, t)
+    filtro_todas = temporadas_texto(ctx)
+
+    def gramaje():
+        salida = anonimo[anonimo["lugar"] == "Salida"].assign(temporada=lambda d: d["temporada"].astype(str))
+        figura = g.histograma_grupos(salida, "peso_muestra_g", "temporada", "Peso de muestra de salida (g)", "g", 2,
+                                     colores=COLORES_TEMPORADA, curva=False)
+        referencia = pd.concat([referencia_planta(ctx.de(anonimo, x), ["peso_muestra_g", "vol_ml", "ml_por_g"])
+                                .assign(temporada=str(x)) for x in ctx.temporadas], ignore_index=True)
+        med = referencia[(referencia["variable"] == "peso_muestra_g") & (referencia["lugar"] == "Salida")]
+        return Figura("19e", "Gramaje de las muestras de salida", filtro_todas, f"N = {numero(len(salida), 0)} muestras",
+                      "Mediana del gramaje de salida: " + ", ".join(f"{x} {numero(m, 1)} g (IQR {numero(i, 1)})" for x, m, i
+                                                                  in zip(med["temporada"], med["mediana"], med["iqr"]))
+                      + ". En 2026 aparece un pico en 5 g (muestras a 5 g fijo).",
+                      estilizar(figura, "Gramaje de las muestras de salida",
+                                f"Distribución por temporada. N = {numero(len(salida), 0)}"), referencia)
+
+    def formas_por_mes():
+        meses = porcentaje_fijo(anonimo, "mes")
+        figura = g.barras_por_lugar(meses, "etiqueta", "Mes", eje_de_meses(meses["mes"]))
+        salida = meses[meses["lugar"] == "Salida"]
+        return Figura("19f", "Muestras pesadas a 5 g fijo por mes", filtro_todas,
+                      f"N = {numero(meses['n'].sum(), 0)} muestras",
+                      f"En la salida, de {numero(salida['pct_fijo'].min(), 0)} % a {numero(salida['pct_fijo'].max(), 0)} % "
+                      "por mes; conviven dos formas de pesar (5 g fijo y gramaje variable).",
+                      estilizar(figura, "Muestras pesadas a 5 g fijo por mes",
+                                "4,9–5,1 g = 5 g fijo; el resto, gramaje variable. "
+                                f"N = {numero(meses['n'].sum(), 0)}"), meses.drop(columns="mes"))
+
+    def formas_por_quimico():
+        datos = ctx.de(ctx.laboratorio(ctx.con_nombres), t)
+        tabla = porcentaje_fijo(datos, "analista")
+        figura = g.barras_por_lugar(tabla, "analista", "Químico")
+        salida = tabla[tabla["lugar"] == "Salida"]
+        return Figura("19g", f"Muestras a 5 g fijo por químico {t}", f"Temporada {t}",
+                      f"N = {numero(tabla['n'].sum(), 0)} muestras; {salida['analista'].nunique()} químicos",
+                      f"En la salida, de {numero(salida['pct_fijo'].min(), 0)} % a {numero(salida['pct_fijo'].max(), 0)} % "
+                      "según el químico: la forma de pesar depende de quién mide.",
+                      estilizar(figura, f"Muestras a 5 g fijo por químico · {t}",
+                                f"N = {numero(tabla['n'].sum(), 0)}. Es la técnica del laboratorio, no desempeño."),
+                      tabla)
+
+    def diferencia_formas():
+        filas = [comparar_formas(ctx.de(anonimo, x)).assign(temporada=str(x)) for x in ctx.temporadas]
+        tabla = pd.concat(filas, ignore_index=True).dropna(subset=["diferencia"])
+        medias = tabla.rename(columns={"lugar": "grupo", "n_dias": "n", "diferencia": "media"})
+        figura = g.intervalos_agrupados(medias, "Diferencia 5 g − variable (kg/MT)", "kg/MT", 2, "")
+        figura.add_hline(y=0, line_dash="dot", line_color=GRIS_OSCURO)
+        salida = tabla[tabla["lugar"] == "Salida"]
+        return Figura("19h", "Aceite con 5 g fijo contra gramaje variable", f"{filtro_todas}; mismo eBOE, lugar y día",
+                      f"N = {numero(tabla['n_dias'].sum(), 0)} días",
+                      "En la salida, las muestras de 5 g dan más aceite que las variables del mismo día: "
+                      + ", ".join(f"{x} +{numero(d, 2)} kg/MT" for x, d in zip(salida["temporada"], salida["diferencia"]))
+                      + ".", estilizar(figura, "Aceite con 5 g fijo contra gramaje variable",
+                                       "Diferencia media del mismo eBOE, lugar y día, e IC 95 % (t emparejada). N = "
+                                       f"{numero(tabla['n_dias'].sum(), 0)} días"), tabla)
+
+    def aceite_vs_gramaje():
+        rectas = gramaje_vs_resultado(actual)
+        figura = g.dispersion_por_lugar(actual, "peso_muestra_g", "aceite_fruta", rectas, "Peso de muestra (g)",
+                                        "Aceite en fruta (kg/MT)", "kg/MT")
+        return Figura("19i", f"Aceite en fruta contra gramaje {t}", f"Temporada {t}", f"N = {numero(len(actual), 0)} muestras",
+                      " ".join(frase_gramaje(r) for r in rectas.to_dict("records")),
+                      estilizar(figura, f"Aceite en fruta contra gramaje · {t}",
+                                f"Un punto por muestra, con su recta. N = {numero(len(actual), 0)}", alto=1000), rectas)
+
+    def precision():
+        tabla = pd.concat([precision_titulacion(ctx.de(anonimo, x)).assign(temporada=str(x)) for x in ctx.temporadas],
+                          ignore_index=True)
+        figura = g.columnas_agrupadas(tabla, "lugar", "temporada", "pct_mayor",
+                                      f"Muestras con error de lectura > {numero(ERROR_MAXIMO_PCT, 0)} % (%)", "%", 1)
+        return Figura("19j", "Precisión de la titulación", filtro_todas, f"N = {numero(tabla['n'].sum(), 0)} muestras",
+                      "Error de lectura = 0,05 mL / (mL − blanco). Muestras con más del 1 %: "
+                      + ", ".join(f"{x} {numero(s_['pct_mayor'].max(), 1)} %" for x, s_ in tabla.groupby("temporada"))
+                      + " (máximo entre entrada y salida).",
+                      estilizar(figura, "Precisión de la titulación",
+                                f"% de muestras con menos de 5 mL netos (error > 1 %). N = {numero(tabla['n'].sum(), 0)}"),
+                      tabla)
+
+    def digitos():
+        datos = ctx.de(ctx.laboratorio(ctx.con_nombres), t)
+        tabla = preferencia_digitos(datos, "centesimo")
+        figura = g.mapa_digitos(tabla, "% de veces que se anotó cada dígito en el último dígito de los mL")
+        return Figura("19k", f"Dígitos anotados por químico {t}", f"Temporada {t}; químicos con 50 muestras o más",
+                      f"N = {numero(tabla['n'].sum(), 0)} muestras",
+                      f"{int(((tabla['p'] < 0.05) & (tabla['exceso_0_5'] > 0)).sum())} de {len(tabla)} químicos anotan "
+                      f"0 y 5 de más (redondean la lectura) y {int((tabla['p'] < 0.05).sum())} tienen alguna preferencia "
+                      "de dígito (chi², p < 0,05). Es la técnica de lectura, no desempeño.",
+                      estilizar(figura, f"Último dígito de los mL por químico · {t}",
+                                f"Esperado: 10 % cada dígito. N = {numero(tabla['n'].sum(), 0)}. Es la técnica de "
+                                "lectura, no desempeño."), tabla)
+
+    def repetidas():
+        por_mes = repetidas_por_mes(anonimo)
+        figura = g.columnas_mensuales(por_mes.assign(valor=por_mes["pct"], n=por_mes["entradas"]),
+                                      eje_de_meses(por_mes["mes"]), "% de entradas repetidas", "%", por_eboe=False)
+        total = {str(x): 100 * s_["repetidas"].sum() / s_["entradas"].sum()
+                 for x, s_ in por_mes.assign(t=pd.to_datetime(por_mes["mes"].astype(str)).dt.year).groupby("t")}
+        return Figura("19l", "Entradas repetidas en varios eBOE", filtro_todas,
+                      f"N = {numero(por_mes['entradas'].sum(), 0)} muestras de entrada",
+                      "Mismo peso y mL en la entrada de más de un eBOE a la misma hora (posible copia): "
+                      + ", ".join(f"{x} {numero(v, 1)} %" for x, v in total.items()) + ". Quedan fuera de las "
+                      "comparaciones entre eBOE.", estilizar(figura, "Entradas repetidas en varios eBOE",
+                                                            "% de las muestras de entrada por mes. N = "
+                                                            f"{numero(por_mes['entradas'].sum(), 0)}"),
+                      por_mes.drop(columns="mes"))
+
+    def analistas():
+        datos = ctx.de(ctx.laboratorio(ctx.con_nombres), t)
+        resultado = comparar_analistas(datos[datos["lugar"] == "Salida"], "aceite_fruta")
+        if resultado["p"] is None:
+            raise ValueError("sin semanas con dos o más químicos")
+        figura = g.intervalos(resultado["medias"], "Aceite en fruta de salida (kg/MT)", "kg/MT", 2, titulo_x="Químico",
+                              titulo="Media ajustada e IC del 95 %")
+        return Figura("19m", f"Aceite de salida por químico {t}", f"Temporada {t}; mismo eBOE y semana",
+                      f"N = {numero(resultado['n'], 0)} muestras",
+                      f"El aceite de salida cambia según el químico ({texto_p(resultado['p'])}): "
+                      f"{numero(resultado['medias']['media'].max() - resultado['medias']['media'].min(), 2)} kg/MT entre "
+                      "la media ajustada más alta y la más baja. Parte viene del gramaje (19h): quien más pesa a 5 g da "
+                      "más aceite.",
+                      estilizar(figura, f"Aceite de salida por químico · {t}",
+                                f"Medias ajustadas por eBOE × semana. N = {numero(resultado['n'], 0)}. Es lectura del "
+                                "laboratorio (técnica, gramaje), no desempeño."), resultado["medias"])
+
+    def normalidad(lugar, codigo):
+        """Períodos con la misma normalidad dentro de cada temporada (el receso entre temporadas no cuenta) y la carta
+        de la temporada actual."""
+        largos = {}
+        for x in ctx.temporadas:
+            periodos_t = periodos_misma_normalidad(normalidad_diaria(ctx.de(anonimo, x), lugar))
+            largos[str(x)] = int(periodos_t["largo"].sum())
+        diaria = normalidad_diaria(actual, lugar)
+        periodos = periodos_misma_normalidad(diaria)
+        carta = carta_normalidad(diaria, periodos)
+        figura = estilizar(g.grafico_normalidad(carta, periodos, f"Normalidad {lugar.lower()} (N)"),
+                           f"Normalidad del titulante · {lugar.lower()} {t}",
+                           f"Un punto por día; sombreado: más de 15 días con la misma. N = {numero(len(diaria), 0)} días")
+        figura.update_layout(margin=dict(r=170))
+        return Figura(codigo, f"Normalidad del titulante de {lugar.lower()} {t}", f"Temporada {t} (períodos de cada "
+                      "temporada en la lectura)", f"N = {numero(len(diaria), 0)} días",
+                      "Períodos de más de 15 días con la misma normalidad (posible falta de re-estandarización): "
+                      + ", ".join(f"{x} {n}" for x, n in largos.items()) + ".", figura,
+                      periodos.drop(columns=[c for c in ("primero", "ultimo") if c in periodos]))
+
+    def vol_alto():
+        altos = muestras_vol_alto(anonimo)
+        tabla = altos[["temporada", "fecha_hora", "eboe", "lugar", "peso_muestra_g", "vol_ml", "normalidad",
+                       "aceite_fruta"]]
+        return Figura("19o", f"Muestras con más de {numero(VOL_MAXIMO_ML, 0)} mL", filtro_todas,
+                      f"N = {len(tabla)} muestras",
+                      "Más de 50 mL suele ser una bureta rellenada a mitad de la titulación o un error de carga: "
+                      + ", ".join(f"{x}: {n}" for x, n in tabla["temporada"].value_counts().sort_index().items()) + ".",
+                      None, tabla)
+
+    def revisar_centrifugas():
+        marcadas = para_revisar(ctx.muestras)
+        largas = [(x, m.split(" (")[0].split(":")[0].strip()) for x, texto in zip(marcadas["temporada"], marcadas["motivo"])
+                  for m in texto.split("; ")]
+        tabla = pd.DataFrame(largas, columns=["temporada", "motivo"]).value_counts().reset_index(name="n")
+        tabla["motivo"] = tabla["motivo"].map(lambda m: m if len(m) <= 60 else m[:59].rsplit(" ", 1)[0] + "…")
+        tabla["temporada"] = tabla["temporada"].astype(str)
+        tabla = tabla.groupby(["temporada", "motivo"], as_index=False)["n"].sum()
+        figura = g.columnas_agrupadas(tabla, "motivo", "temporada", "n", "Muestras marcadas", "muestras", 0)
+        figura.update_xaxes(tickangle=-30)
+        totales = ctx.muestras.groupby("temporada").size()
+        return Figura("19p", "Muestras de centrífugas para revisar", f"{filtro_todas}; importadas tal cual, con su motivo",
+                      f"N = {numero(tabla['n'].sum(), 0)} marcas en {numero(len(marcadas), 0)} muestras",
+                      "Principales: " + "; ".join(f"{x} {m} ({n})" for x, m, n in tabla.sort_values("n", ascending=False)
+                                                  .head(4).itertuples(index=False)) + ". Muestras totales: "
+                      + ", ".join(f"{x} {numero(n, 0)}" for x, n in totales.items()) + ".",
+                      estilizar(figura, "Muestras de centrífugas para revisar",
+                                "Una muestra puede tener varios motivos. N = "
+                                f"{numero(len(marcadas), 0)} muestras marcadas", alto=1000), tabla)
+
+    return _partes(ctx, [
+        ("19e", "Gramaje de las muestras de salida", gramaje),
+        ("19f", "Muestras pesadas a 5 g fijo por mes", formas_por_mes),
+        ("19g", "Muestras a 5 g fijo por químico", formas_por_quimico),
+        ("19h", "Aceite con 5 g fijo contra gramaje variable", diferencia_formas),
+        ("19i", "Aceite en fruta contra gramaje", aceite_vs_gramaje),
+        ("19j", "Precisión de la titulación", precision),
+        ("19k", "Dígitos anotados por químico", digitos),
+        ("19l", "Entradas repetidas en varios eBOE", repetidas),
+        ("19m", "Aceite de salida por químico", analistas),
+        ("19n1", "Normalidad del titulante de entrada", lambda: normalidad("Entrada", "19n1")),
+        ("19n2", "Normalidad del titulante de salida", lambda: normalidad("Salida", "19n2")),
+        ("19o", "Muestras con más de 50 mL", vol_alto),
+        ("19p", "Muestras de centrífugas para revisar", revisar_centrifugas)])
+
+
 def _por_turno(datos: pd.DataFrame, ajuste: list[str]) -> pd.DataFrame:
     tabla = turno_por_temporada(datos, "eficiencia_pct", ajuste)
     tabla = tabla[tabla["estimable"]].rename(columns={"turno": "grupo"})
@@ -991,7 +1211,7 @@ def fig_20(ctx: Contexto) -> list[Figura]:
 
 
 FIGURAS = [fig_03a, fig_03b, fig_03c, fig_04, fig_05a, fig_05b, fig_06, fig_07, fig_08, fig_09, fig_10, fig_11, fig_12,
-           fig_13, fig_14, fig_15, fig_16, fig_17, fig_18, fig_19, fig_19d, fig_20]
+           fig_13, fig_14, fig_15, fig_16, fig_17, fig_18, fig_19, fig_19d, fig_19lab, fig_20]
 
 
 # ---------------------------------------------------------------- salida
