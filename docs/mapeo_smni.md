@@ -36,10 +36,14 @@ No se usan: Hoja4, Oil per hour, Sheet3 y las tablas dinámicas.
   - Salto hacia adelante: si la ronda siguiente vuelve a un momento entre el registro anterior y esta fila, es un pico
     aislado (fecha mal escrita) y se corrige igual; si no, es una parada de planta y se respeta.
   - La regla literal (solo la medianoche) daba ~155 choques de eBOE y hora y rechazaba el dato bueno: por eso el
-    control de secuencia. Resultado: 2025, 233 filas corregidas, 7 por formato de 12 horas, 30 sin fecha, 17
-    rechazadas por secuencia; 2026, 95, 4, 2 y 0 (más 967 fechas en texto). La última semana de 2025 (22–30/09) tiene
-    fechas inconsistentes (una fecha de plantilla repetida dos días): con la secuencia de horas el laboratorio termina
-    el 30/09 12:00, medio día después del último turno de Yields.
+    control de secuencia (confirmado por Ramiro; también en centrífugas).
+- Pares copiados (misma fecha, hora, eBOE y valores que uno anterior): se rechazan antes de armar las fechas
+  (`quitar_copias`). En 2025 el día 25/09 está pegado dos veces (filas 10138–10230 = 10042–10134): sin sacarlo, todo
+  lo que seguía quedaba un día corrido y el laboratorio terminaba medio día después del último turno de Yields. Sin la
+  copia, termina el 29/09 12:00 (dentro del último día de Yields). Resultado: 2025, 48 pares copiados, 81 filas
+  corregidas por secuencia; 2026, 1 copiado y 99 corregidas (más 969 fechas en texto).
+- `--reemplazar` borra lo que cargó antes el importador (salvo lo corregido en la app) y vuelve a cargar: hace falta
+  cuando cambia la regla de fechas.
 
 ## 3. Laboratorio eBOE (hojas BOE y BOE 2026)
 
@@ -59,7 +63,8 @@ No se usan: Hoja4, Oil per hour, Sheet3 y las tablas dinámicas.
   "Fruit sample [kg]" y "Lemons in the sample" (2025) están vacías.
 - Se ignoran: peso de cangilón ("Bucket Weight"), "Program mini", "eBOE efficiency" de la planilla (se recalcula).
 - Filas vacías de la plantilla (sin aceite): se saltean (2025 tiene ~7.000 pares de filas y ~2.870 con datos).
-- Fuera de rango (se marca en `revisar`, no se borra): entrada fuera de 3–10 kg/MT, salida fuera de 0,1–2,5 kg/MT,
+- Fuera de rango (se marca en `revisar`, no se borra): entrada fuera de 3–10 kg/MT (además queda fuera de los cálculos:
+  `core.analisis.FUERA_DE_LOS_CALCULOS`; en 2026, 96 y 0,62), salida fuera de 0,1–2,5 kg/MT,
   limones en 10 kg fuera de 40–100, caudal de fase pesada < 1.000 L/h, pH igual al aceite en emulsión (posible copia).
 - **Fruta de verano (ene–feb 2026)**: proceso con temporada 2026, etiqueta "verano 2026" y `en_comparaciones` = no:
   fuera de las comparaciones, de los botones de temporada y de los límites por defecto, sin botón; se ve solo eligiendo

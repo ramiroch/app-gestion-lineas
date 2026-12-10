@@ -22,6 +22,10 @@ from core.programa import numero_programa
 from core.turnos import fecha_produccion, turno_de
 
 TIPO_EBOE = "BOE"
+# Marca en AnalisisScott.revisar de un valor fuera del rango del método: el análisis queda guardado y marcado, pero sin
+# resultado en los cálculos (promedios, eficiencia del par y comparaciones). Lo pone el importador (por ejemplo SMNI:
+# entrada fuera de 3–10 kg/MT).
+FUERA_DE_LOS_CALCULOS = "no entra en los cálculos"
 LUGARES = {"fruta entrada": "Entrada", "fruta salida": "Salida"}
 COLUMNAS = ["analisis_id", "fecha_hora", "fecha_produccion", "turno", "temporada", "proceso_id",
             "proceso", "eboe", "lugar", "analista", "aceite_fruta", "eficiencia_par", "programa", "tph",
@@ -121,7 +125,8 @@ def tabla_analisis(sesion: Session, planta_id: int, desde: datetime | None = Non
     """Una fila por análisis de fruta (entrada o salida) de los eBOE de la planta.
 
     Columnas (COLUMNAS): fecha_produccion y turno se calculan con core.turnos;
-    aceite_fruta (kg/MT) con core.calculos desde los datos crudos (o el valor reportado, resultado_analisis()); rallado tal como se cargó (se
+    aceite_fruta (kg/MT) con core.calculos desde los datos crudos (o el valor reportado, resultado_analisis()); vacío si
+    el análisis tiene la marca FUERA_DE_LOS_CALCULOS (sigue en la tabla, sin resultado ni eficiencia de par); rallado tal como se cargó (se
     registra en la Salida: Ok, Poco rallada, Sobre rallada); eficiencia_par
     (fracción) va en las dos filas del par entrada/salida del mismo eBOE y la misma
     fecha_hora, y queda vacía si falta una de las dos; programa y tph salen de la lectura
@@ -141,7 +146,8 @@ def tabla_analisis(sesion: Session, planta_id: int, desde: datetime | None = Non
         fila["blanco_ml"], fila["normalidad"] = a.blanco_ml, a.normalidad
         fila["n_frutos"], fila["peso_fruta_kg"], fila["calidad"] = a.n_frutos, a.peso_fruta_kg, a.calidad
         fila["fruta"] = a.fruta
-        fila["aceite_fruta"] = resultado_analisis(planta, a, aceite_en_fruta)
+        fila["aceite_fruta"] = (None if FUERA_DE_LOS_CALCULOS in (a.revisar or "")
+                                else resultado_analisis(planta, a, aceite_en_fruta))
         fila["revisar"] = a.revisar
     tabla = unir_plc(_a_tabla(filas, COLUMNAS), _plc(sesion, planta_id, con_plc))
     tabla["eficiencia_par"] = _eficiencias_de_pares(tabla)

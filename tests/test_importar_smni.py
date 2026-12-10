@@ -3,6 +3,7 @@ medianoche y las correcciones de secuencia, pares Entry/Exit, valor reportado, o
 
 from datetime import date, datetime, time, timedelta
 
+import pandas as pd
 import pytest
 from openpyxl import Workbook
 from sqlalchemy import select
@@ -156,3 +157,34 @@ def test_sin_planta_error_claro(sesion):  # noqa: F811
 def test_paso_maximo_por_defecto():
     from core.importar_smni import PASO_MAXIMO
     assert PASO_MAXIMO == timedelta(hours=6)
+
+
+def test_quitar_copias_saca_el_dia_pegado_dos_veces():
+    from core.importar_smni import quitar_copias
+    dia = datetime(2025, 9, 25)
+    par = lambda fila, hora, aceite: {"fila": fila, "entrada": {"fecha": dia, "hora": hora, "eboe": 1, "aceite": aceite},  # noqa: E731
+                                      "salida": {"aceite": 0.5}}
+    pares = [par(10, time(6, 0), 5.6), par(12, time(7, 0), 5.7), par(20, time(6, 0), 5.6), par(22, time(7, 0), 5.7),
+             par(24, time(8, 0), 4.9)]
+    reporte = Reporte()
+    assert [p["fila"] for p in quitar_copias(pares, reporte, "BOE")] == [10, 12, 24]
+    assert reporte.cantidad("rechazada") == 2 and "igual a la fila 10" in reporte.filas[0][3]
+
+
+def test_entrada_fuera_de_rango_queda_fuera_de_los_calculos_y_reemplazar(sesion, planta, tmp_path):  # noqa: F811
+    from core.analisis import tabla_analisis
+    dia = datetime(2026, 5, 3)
+    filas_2026 = [[dia, time(6, 0), "BEN", 1, 10, 12, 11, None, None, 5000, "Entry", 55, 96],
+                  [dia, time(6, 0), None, None, None, None, None, None, None, None, "Exit", 56, 0.6],
+                  [dia, time(7, 0), "BEN", 1, 10, 12, 11, None, None, 5000, "Entry", 55, 5.2],
+                  [dia, time(7, 0), None, None, None, None, None, None, None, None, "Exit", 56, 0.6]]
+    ruta = _planilla(tmp_path / "smni.xlsx", [], filas_2026)
+    importar_smni(sesion, ruta, planta=planta.nombre)
+    tabla = tabla_analisis(sesion, planta.id, con_plc=False)
+    entradas = tabla[tabla["lugar"] == "Entrada"].set_index("fecha_hora")
+    assert pd.isna(entradas.loc[datetime(2026, 5, 3, 6), "aceite_fruta"])               # 96: marcada y sin resultado
+    assert pd.isna(entradas.loc[datetime(2026, 5, 3, 6), "eficiencia_par"])
+    assert "no entra en los cálculos" in entradas.loc[datetime(2026, 5, 3, 6), "revisar"]
+    assert entradas.loc[datetime(2026, 5, 3, 7), "aceite_fruta"] == 5.2
+    resumen = importar_smni(sesion, ruta, planta=planta.nombre, reemplazar=True)[0]
+    assert resumen["AnalisisScott"]["creados"] == 4 and len(sesion.scalars(select(AnalisisScott)).all()) == 4

@@ -14,7 +14,10 @@ BOE 2026 (fila 1).
   toma la del registro anterior, con la regla de LEDESMA (si la hora retrocede y la fecha no avanzó, +1 día), y se
   marca; una medianoche o una tarde escrita en formato de 12 horas se corrige si es la única que encaja (marcada).
 - Fruta de verano (ene–feb de la hoja 2026): proceso "verano 2026" fuera de las comparaciones (en_comparaciones = no).
-- Fuera de rango (LIMITES_REVISAR): se marca en revisar, no se borra.
+- Fuera de rango (LIMITES_REVISAR): se marca en revisar, no se borra. La entrada fuera de 3–10 kg/MT además queda
+  fuera de los cálculos (core.analisis.FUERA_DE_LOS_CALCULOS).
+- Pares copiados (misma fecha, hora, eBOE y valores que uno anterior, por ejemplo un día pegado dos veces): se
+  rechazan antes de armar las fechas (quitar_copias).
 - Filas vacías de la plantilla (sin aceite ni emulsión): se saltean.
 - Se puede correr muchas veces: lo que ya existe (por su clave) se actualiza; con solo_nuevos no se toca (las
   diferencias van al reporte). Un dato corregido en la app no se pisa.
@@ -30,11 +33,13 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from openpyxl import load_workbook
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from core.analisis import FUERA_DE_LOS_CALCULOS
 from core.crear_base import crear_tablas
 from core.db import crear_motor, crear_sesion
+from core.cambios import claves_protegidas
 from core.importar_ledesma import TABLA_CAMBIO, Reporte, _Cargador, normalizar_texto
 from core.models import AnalisisScott, LecturaOperacion, Planta, texto_origen
 
@@ -249,6 +254,24 @@ def armar_pares(filas: list[tuple[int, dict]], reporte: Reporte, hoja: str) -> l
     return pares
 
 
+def quitar_copias(pares: list[dict], reporte: Reporte, hoja: str) -> list[dict]:
+    """Saca los pares copiados: misma fecha y hora escritas, mismo eBOE y los mismos valores (aceite de entrada y de
+    salida, emulsión) que un par anterior de la hoja (por ejemplo, un día pegado dos veces). Van al reporte como
+    rechazados, antes de armar las fechas (si quedaran, correrían un día todo lo que sigue)."""
+    vistos, resultado = {}, []
+    for par in pares:
+        e, s = par["entrada"], par["salida"] or {}
+        clave = tuple(str(v) for v in (e.get("fecha"), e.get("hora"), e.get("eboe"), e.get("aceite"), s.get("aceite"),
+                                       e.get("emulsion")))
+        if clave in vistos:
+            reporte.agregar(hoja, par["fila"], "rechazada", f"Fila copiada: igual a la fila {vistos[clave]} (misma fecha, "
+                                                            "hora, eBOE y valores).")
+            continue
+        vistos[clave] = par["fila"]
+        resultado.append(par)
+    return resultado
+
+
 def _vacio(valor) -> bool:
     return valor is None or (isinstance(valor, str) and not valor.strip())
 
@@ -361,7 +384,10 @@ def _cargar_par(par: dict, hoja: str, archivo: str, temporada: int, puntos: dict
         if aceite is None:
             continue
         peso, frutos, motivo_calibre = calibre(datos, lugar)
-        motivos = [marca_fecha, fuera_de(aceite, LIMITES_REVISAR[lugar], lugar, "kg/MT"), motivo_calibre]
+        fuera = fuera_de(aceite, LIMITES_REVISAR[lugar], lugar, "kg/MT")
+        if fuera and lugar == "entrada":              # la entrada fuera de 3–10 no entra en los cálculos
+            fuera = f"{fuera} ({FUERA_DE_LOS_CALCULOS})"
+        motivos = [marca_fecha, fuera, motivo_calibre]
         if lugar == "entrada" and caudal_lh is not None and caudal_lh < CAUDAL_FP_MINIMO_LH:
             motivos.append(f"caudal de fase pesada {caudal_lh:g} L/h (< {CAUDAL_FP_MINIMO_LH})")
         campos = comunes | {"punto_muestreo_id": punto.id, "valor_reportado": aceite, "peso_fruta_kg": peso,
@@ -414,7 +440,7 @@ def importar_laboratorio(libro, archivo: str, planta: Planta, cargador: _Cargado
         raise ValueError(f'La planta "{planta.nombre}" no tiene eBOE con puntos de muestreo (hoja PuntoMuestreo).')
     cuentas = {}
     for hoja, temporada in HOJAS_LABORATORIO.items():
-        pares = armar_pares(leer_hoja_laboratorio(libro[hoja]), reporte, hoja)
+        pares = quitar_copias(armar_pares(leer_hoja_laboratorio(libro[hoja]), reporte, hoja), reporte, hoja)
         fechas = resolver_momentos([{"fecha": p["entrada"].get("fecha"), "hora": p["entrada"].get("hora")}
                                     for p in pares], temporada)
         vistas, rechazados = {}, 0
@@ -433,10 +459,30 @@ def importar_laboratorio(libro, archivo: str, planta: Planta, cargador: _Cargado
     return cuentas
 
 
+def borrar_importados(sesion: Session, planta: Planta) -> int:
+    """Borra los análisis y lecturas de la planta que cargó este importador (cargado_por = CARGADO_POR), salvo los que
+    tienen historial de cambios en la app. Para volver a importar cuando cambia la regla de fechas (--reemplazar):
+    una reimportación común no saca los registros que quedaron con otra fecha. Devuelve cuántos borró."""
+    protegidas = {clave for tabla, clave in claves_protegidas(sesion)}
+    puntos = [p.id for linea in planta.lineas for e in linea.equipos for p in e.puntos_muestreo]
+    equipos = [e.id for linea in planta.lineas for e in linea.equipos]
+    borrados = 0
+    for modelo, columna, ids in ((AnalisisScott, AnalisisScott.punto_muestreo_id, puntos),
+                                 (LecturaOperacion, LecturaOperacion.equipo_id, equipos)):
+        candidatos = sesion.scalars(select(modelo).where(columna.in_(ids), modelo.cargado_por == CARGADO_POR)).all()
+        quedan = [r.id for r in candidatos if (getattr(r, columna.key), r.fecha_hora) not in protegidas]
+        if quedan:
+            sesion.execute(delete(modelo).where(modelo.id.in_(quedan)))
+            borrados += len(quedan)
+    sesion.flush()
+    return borrados
+
+
 def importar_smni(sesion: Session, ruta: Path = RUTA_EXCEL, planta: str = PLANTA, solo_nuevos: bool = False,
-                  guardar: bool = True) -> tuple[dict, Reporte, dict]:
+                  guardar: bool = True, reemplazar: bool = False) -> tuple[dict, Reporte, dict]:
     """Carga la planilla de SMNI. Devuelve (resumen por tabla, reporte, cuentas por hoja). Todo se guarda junto al
-    final; guardar=False arma todo y deshace (--simular)."""
+    final; guardar=False arma todo y deshace (--simular). reemplazar=True: antes borra lo que cargó este importador
+    (borrar_importados)."""
     la_planta = sesion.scalars(select(Planta).where(Planta.nombre == planta)).one_or_none()
     if la_planta is None:
         raise ValueError(f'No existe la planta "{planta}". Importá primero los datos maestros '
@@ -446,6 +492,10 @@ def importar_smni(sesion: Session, ruta: Path = RUTA_EXCEL, planta: str = PLANTA
     ruta = Path(ruta)
     libro = load_workbook(ruta, data_only=True, read_only=True)
     reporte = Reporte()
+    if reemplazar:
+        borrados = borrar_importados(sesion, la_planta)
+        sesion.expire_all()
+        reporte.agregar("—", 0, "aviso", f"--reemplazar: se borraron {borrados} registros cargados antes por el importador.")
     resumen = {tabla: {"creados": 0, "actualizados": 0, "sin_cambios": 0, "con_diferencias": 0}
                for tabla in ("Proceso", "AnalisisScott", "LecturaOperacion", "RegistroProduccion")}
     cargador = _Cargador(sesion, la_planta, resumen, reporte, solo_nuevos)
@@ -475,11 +525,13 @@ if __name__ == "__main__":
     argumentos.add_argument("--archivo", default=RUTA_EXCEL, help="planilla a importar")
     argumentos.add_argument("--solo-nuevos", action="store_true", help="no toca lo ya cargado (muestra diferencias)")
     argumentos.add_argument("--simular", action="store_true", help="arma el reporte sin guardar nada")
+    argumentos.add_argument("--reemplazar", action="store_true",
+                            help="borra lo que cargó antes este importador (salvo lo corregido en la app) y vuelve a cargar")
     opciones = argumentos.parse_args()
     motor = crear_motor()
     crear_tablas(motor)
     with crear_sesion(motor) as sesion:
         resumen, reporte, cuentas = importar_smni(sesion, opciones.archivo, solo_nuevos=opciones.solo_nuevos,
-                                                  guardar=not opciones.simular)
+                                                  guardar=not opciones.simular, reemplazar=opciones.reemplazar)
     reporte.guardar(RUTA_REPORTE)
     print(texto_resumen(resumen, reporte, cuentas, simulado=opciones.simular))
