@@ -41,7 +41,7 @@ from core.crear_base import crear_tablas
 from core.db import crear_motor, crear_sesion
 from core.cambios import claves_protegidas
 from core.importar_ledesma import TABLA_CAMBIO, Reporte, _Cargador, normalizar_texto
-from core.models import AnalisisScott, LecturaOperacion, Planta, texto_origen
+from core.models import AnalisisScott, LecturaOperacion, MuestraCentrifuga, Planta, texto_origen
 
 CARPETA_DATOS = Path(__file__).resolve().parent.parent / "data"
 RUTA_EXCEL = CARPETA_DATOS / "historico" / "Oil Extraction Control - Production 1 (actualizado).xlsx"
@@ -50,6 +50,22 @@ PLANTA = "San Miguel Natural Ingredients"
 CARGADO_POR = "importar_smni"
 FRUTA = "Limón"
 HOJAS_LABORATORIO = {"BOE": 2025, "BOE 2026": 2026}       # hoja → temporada
+HOJAS_CENTRIFUGAS = {"Oil Centrifuge": 2025, "Oil Centrifuge 2026": 2026}
+RUTA_REFERENCIAS = CARPETA_DATOS / "referencias_centrifugas_smni.csv"
+# Filas de un muestreo de centrífuga (columna Stream) → fase; a la derecha, el bloque de la pulidora.
+FASES_PRIMARIA = {"Emulsion": "emulsion", "Light phase": "fase_liviana", "Heavy phase": "fase_pesada",
+                  "Discharge": "descarga"}
+FASES_PULIDORA = {"Feed": "emulsion", "Oil": "fase_liviana", "Heavy phase": "fase_pesada", "Discharge": "descarga"}
+# Texto de "Primary centrifuge" → código del equipo (en minúsculas y sin espacios); "449" es un error de tipeo.
+PRIMARIAS = {"gea750": "SMN-CEN-01", "alfalaval450": "SMN-CEN-02", "alfalaval449": "SMN-CEN-02"}
+PULIDORA = "SMN-PUL-01"
+# Encabezado de las hojas de centrífugas → nombre interno (primaria, a la izquierda del segundo "Stream").
+COLUMNAS_CENTRIFUGA = {"date": "fecha", "time": "hora", "operator": "operador", "stream": "fase",
+                       "primary centrifuge": "equipo", "inlet flow [l/h]": "caudal", "oil content [%]": "aceite",
+                       "discharge time [min]": "t_min", "solids": "solidos", "back pressure": "cp",
+                       "centrifuge effciency": "eficiencia", "observations": "observaciones"}
+COLUMNAS_PULIDORA = {"stream": "fase", "oil content [%]": "aceite", "discharge time [min]": "t_min",
+                     "observations": "observaciones"}
 VERANO = {"temporada": 2026, "meses": (1, 2), "etiqueta": "verano 2026", "numero": 0}
 PESO_MUESTRA_LIMONES_KG = 10                              # "Lemons in 10kg": frutos en una muestra de 10 kg
 LIMITES_REVISAR = {"entrada": (3, 10), "salida": (0.1, 2.5), "limones": (40, 100)}   # fuera: se marca
@@ -73,12 +89,12 @@ class ErrorFila(Exception):
 # ---------------------------------------------------------------- lectura (funciones puras)
 
 def numero(valor) -> float | None:
-    """Número de una celda: 5.4, "6.51", "6,51" → float; vacío, " " o "-" → None. ErrorFila si es otro texto."""
+    """Número de una celda: 5.4, "6.51", "6,51", "0,5%" → float; vacío, " " o "-" → None. ErrorFila si es otro texto."""
     if valor is None or isinstance(valor, bool):
         return None
     if isinstance(valor, (int, float)):
         return float(valor)
-    texto = str(valor).strip()
+    texto = str(valor).strip().removesuffix("%").strip()
     if texto in ("", "-"):
         return None
     try:
@@ -468,7 +484,8 @@ def borrar_importados(sesion: Session, planta: Planta) -> int:
     equipos = [e.id for linea in planta.lineas for e in linea.equipos]
     borrados = 0
     for modelo, columna, ids in ((AnalisisScott, AnalisisScott.punto_muestreo_id, puntos),
-                                 (LecturaOperacion, LecturaOperacion.equipo_id, equipos)):
+                                 (LecturaOperacion, LecturaOperacion.equipo_id, equipos),
+                                 (MuestraCentrifuga, MuestraCentrifuga.equipo_id, equipos)):
         candidatos = sesion.scalars(select(modelo).where(columna.in_(ids), modelo.cargado_por == CARGADO_POR)).all()
         quedan = [r.id for r in candidatos if (getattr(r, columna.key), r.fecha_hora) not in protegidas]
         if quedan:
@@ -476,6 +493,251 @@ def borrar_importados(sesion: Session, planta: Planta) -> int:
             borrados += len(quedan)
     sesion.flush()
     return borrados
+
+
+# ---------------------------------------------------------------- centrífugas
+
+def guardar_referencias(referencias: list[dict], ruta: Path = RUTA_REFERENCIAS):
+    """Compara las referencias de la planilla con el balance de la app (de la base, ya cargada) y las guarda en un CSV
+    (separador ";"). Devuelve la tabla (comparar_referencias)."""
+    from core.analisis_centrifugas import balance_por_muestreo, por_muestreo, tabla_muestras
+    with crear_sesion(crear_motor()) as sesion:
+        planta = sesion.scalars(select(Planta).where(Planta.nombre == PLANTA)).one()
+        balance = balance_por_muestreo(por_muestreo(tabla_muestras(sesion, planta.id)))
+    tabla = comparar_referencias(referencias, balance)
+    tabla.to_csv(ruta, sep=";", index=False, encoding="utf-8-sig", decimal=",")
+    return tabla
+
+
+def texto_referencias(tabla) -> str:
+    """Resumen por temporada y equipo: mediana de la eficiencia de la planilla y de la app y mediana de la diferencia."""
+    if tabla.empty:
+        return "Sin referencias de la planilla."
+    con_ambas = tabla.dropna(subset=["eficiencia_planilla", "eficiencia_app"])
+    lineas = [f"Referencias de la planilla contra la app (detalle en {RUTA_REFERENCIAS}):"]
+    for (temporada, codigo), sub in con_ambas.groupby(["temporada", "codigo"]):
+        lineas.append(f"  {temporada} {codigo}: N {len(sub)} · eficiencia mediana planilla {sub['eficiencia_planilla'].median():.2f} %"
+                      f" / app {sub['eficiencia_app'].median():.2f} % · diferencia mediana {sub['dif_eficiencia'].median():+.2f}"
+                      f" · caudal liviana {sub['dif_caudal_liviana'].median():+.1f} L/h · pesada {sub['dif_caudal_pesada'].median():+.1f} L/h")
+    return "\n".join(lineas)
+
+def leer_hoja_centrifugas(hoja) -> list[tuple[int, dict, dict]]:
+    """[(fila del Excel, datos de la primaria, datos de la pulidora)] debajo del encabezado (la fila con "Date" y
+    "Stream"). La primaria usa las columnas a la izquierda del segundo "Stream"; la pulidora, las de su derecha."""
+    filas = hoja.iter_rows(values_only=True)
+    for numero_fila, fila in enumerate(filas, start=1):
+        textos = [" ".join(str(c).split()).lower() if c is not None else "" for c in fila]
+        if "date" in textos and textos.count("stream") >= 1:
+            break
+    else:
+        raise ValueError(f'La hoja "{hoja.title}" no tiene el encabezado (Date … Stream).')
+    corte = [i for i, t in enumerate(textos) if t == "stream"][1:2] or [len(textos)]
+    izquierda = {COLUMNAS_CENTRIFUGA[t]: i for i, t in reversed(list(enumerate(textos[:corte[0]])))
+                 if t in COLUMNAS_CENTRIFUGA}
+    derecha = {COLUMNAS_PULIDORA[t]: corte[0] + i for i, t in reversed(list(enumerate(textos[corte[0]:])))
+               if t in COLUMNAS_PULIDORA}
+    leer = lambda fila, columnas: {n: (fila[i] if i < len(fila) else None) for n, i in columnas.items()}   # noqa: E731
+    return [(numero_fila + k, leer(f, izquierda), leer(f, derecha)) for k, f in enumerate(filas, start=1)]
+
+
+def armar_bloques(filas: list) -> list[dict]:
+    """Bloques de 4 filas (Emulsion, Light phase, Heavy phase, Discharge): [{fila, primaria: {fase: datos},
+    pulidora: {fase: datos}, filas: {fase: número}}]. Solo los bloques con algún aceite anotado (primaria o pulidora):
+    la planilla trae muchos bloques prellenados (tiempo de descarga, densidad, caudal de descarga) sin muestras."""
+    bloques, i = [], 0
+    while i < len(filas):
+        _, datos, _ = filas[i]
+        if str(datos.get("fase") or "").strip() != "Emulsion":
+            i += 1
+            continue
+        grupo = filas[i:i + 4]
+        primaria = {FASES_PRIMARIA.get(str(d.get("fase") or "").strip()): d for _, d, _ in grupo}
+        pulidora = {FASES_PULIDORA.get(str(p.get("fase") or "").strip()): p for _, _, p in grupo}
+        primaria.pop(None, None)
+        pulidora.pop(None, None)
+        con_dato = lambda d, claves: any(not _vacio(d.get(c)) for c in claves)     # noqa: E731
+        if any(con_dato(d, ("aceite",)) for d in [*primaria.values(), *pulidora.values()]):
+            bloques.append({"fila": grupo[0][0], "primaria": primaria, "pulidora": pulidora,
+                            "filas": {FASES_PRIMARIA.get(str(d.get("fase") or "").strip()): n for n, d, _ in grupo}})
+        i += 4
+    return bloques
+
+
+def codigo_primaria(texto) -> str | None:
+    """"GEA 750" → SMN-CEN-01; "Alfalaval 450" (o 449, error de tipeo) → SMN-CEN-02; vacío u otro → None."""
+    return PRIMARIAS.get("".join(str(texto or "").split()).lower())
+
+
+def _equipos_asumidos(bloques: list[dict]) -> dict:
+    """{(año, mes): código} de los meses en que se anotó una sola primaria (para los bloques sin equipo)."""
+    por_mes = {}
+    for b in bloques:
+        codigo = codigo_primaria(b["primaria"].get("emulsion", {}).get("equipo"))
+        if codigo and b.get("fecha_hora"):
+            por_mes.setdefault((b["fecha_hora"].year, b["fecha_hora"].month), set()).add(codigo)
+    return {mes: next(iter(c)) for mes, c in por_mes.items() if len(c) == 1}
+
+
+def importar_centrifugas(libro, archivo: str, planta: Planta, cargador: _Cargador, reporte: Reporte,
+                         sesion: Session) -> tuple[dict, list[dict]]:
+    """Carga las hojas de centrífugas: una MuestraCentrifuga por fase de cada bloque con dato (primaria y pulidora),
+    con el aceite reportado en aceite_pct_medido (no es un "valor pegado": no se invalida), caudal de emulsión,
+    CP de cada fase, sólidos y tiempo de descarga (min × 60). Los caudales, densidades, kg/h y eficiencias de la
+    planilla no se guardan (la app los recalcula): van en las referencias. Fechas: resolver_momentos y quitar copias,
+    como el laboratorio. Devuelve ({hoja: {"bloques", "rechazados"}}, referencias por muestreo)."""
+    hojas = {h: t for h, t in HOJAS_CENTRIFUGAS.items() if h in libro.sheetnames}
+    if not hojas:                                                     # planilla sin las hojas de centrífugas
+        return {}, []
+    equipos = {e.codigo: e for linea in planta.lineas for e in linea.equipos}
+    if PULIDORA not in equipos or not all(c in equipos for c in set(PRIMARIAS.values())):
+        raise ValueError("Faltan las centrífugas de SMNI en los maestros (SMN-CEN-01, SMN-CEN-02 y SMN-PUL-01).")
+    existentes = {(m.equipo_id, m.fecha_hora, m.fase): m for m in sesion.scalars(select(MuestraCentrifuga).where(
+        MuestraCentrifuga.equipo_id.in_([e.id for e in equipos.values()])))}
+    cuentas, referencias, creadas = {}, [], {}                # creadas: (equipo, momento, fase) → fila de esta carga
+    for hoja, temporada in hojas.items():
+        bloques = armar_bloques(leer_hoja_centrifugas(libro[hoja]))
+        vistos, unicos = {}, []
+        for b in bloques:                                            # bloques copiados (mismo día, hora y valores)
+            e = b["primaria"].get("emulsion", {})
+            clave = (str(e.get("fecha")), str(e.get("hora")), str(e.get("equipo")),
+                     *(str(b["primaria"].get(f, {}).get("aceite")) for f in FASES_PRIMARIA.values()))
+            if clave in vistos:
+                reporte.agregar(hoja, b["fila"], "rechazada", f"Bloque copiado: igual al de la fila {vistos[clave]}.")
+                continue
+            vistos[clave] = b["fila"]
+            unicos.append(b)
+        momentos = resolver_momentos([{"fecha": b["primaria"].get("emulsion", {}).get("fecha"),
+                                       "hora": b["primaria"].get("emulsion", {}).get("hora")} for b in unicos], temporada)
+        rechazados = len(bloques) - len(unicos)
+        validos = []
+        for b, m in zip(unicos, momentos):
+            if m["error"]:
+                reporte.agregar(hoja, b["fila"], "rechazada", f"Sin fecha y hora: {m['error']}.")
+                rechazados += 1
+                continue
+            b["fecha_hora"], b["nota_fecha"] = m["fecha_hora"], m["nota_fecha"]
+            validos.append(b)
+        asumidos = _equipos_asumidos(validos)
+        anterior = (None, None)                     # (día, código) del último bloque con la primaria anotada
+        for b in validos:
+            codigo = codigo_primaria(b["primaria"].get("emulsion", {}).get("equipo"))
+            if codigo:
+                anterior = (b["fecha_hora"].date(), codigo)
+            elif anterior[0] == b["fecha_hora"].date():
+                b["equipo_anterior"] = anterior[1]   # el operario la anota en el primer bloque y no la repite
+        for b in validos:
+            rechazados += not _cargar_bloque(b, hoja, archivo, temporada, equipos, asumidos, cargador, reporte,
+                                             existentes, referencias, creadas)
+        cuentas[hoja] = {"bloques": len(bloques), "rechazados": rechazados}
+    return cuentas, referencias
+
+
+def _cargar_bloque(b: dict, hoja: str, archivo: str, temporada: int, equipos: dict, asumidos: dict,
+                   cargador: _Cargador, reporte: Reporte, existentes: dict, referencias: list, creadas: dict) -> bool:
+    """Carga las muestras de un bloque. False si se rechaza (primaria sin equipo y sin uno asumible)."""
+    momento, proceso = b["fecha_hora"], _proceso(cargador, temporada, b["fecha_hora"])
+    emulsion = b["primaria"].get("emulsion", {})
+    marcas = [f"fecha: {b['nota_fecha']}" if b["nota_fecha"] else None]
+    texto_equipo = emulsion.get("equipo")
+    codigo = codigo_primaria(texto_equipo)
+    if codigo and "449" in str(texto_equipo):
+        marcas.append(f'equipo "{texto_equipo}" tomado como Alfa Laval 450')
+    primaria_con_datos = any(not _vacio(d.get(c)) for d in b["primaria"].values() for c in ("aceite", "caudal"))
+    if codigo is None and primaria_con_datos and b.get("equipo_anterior"):
+        codigo = b["equipo_anterior"]
+        marcas.append(f"primaria no indicada, se toma la del bloque anterior del día ({equipos[codigo].nombre})")
+    elif codigo is None and primaria_con_datos:
+        codigo = asumidos.get((momento.year, momento.month))
+        if codigo is None:
+            reporte.agregar(hoja, b["fila"], "rechazada", "Primaria no indicada y ese mes se usó más de una (o "
+                                                          "ninguna): no se carga la primaria del bloque.")
+        else:
+            marcas.append(f"primaria no indicada, asumida {equipos[codigo].nombre} (la única de ese mes)")
+    notas = []
+
+    def num(datos, clave):
+        try:
+            return numero(datos.get(clave))
+        except ErrorFila as error:
+            notas.append(f"{clave}: {error} → vacío.")
+            return None
+
+    def guardar(codigo_equipo, fase, campos, fila):
+        equipo = equipos[codigo_equipo]
+        clave = (equipo.id, momento, fase)
+        campos = {"equipo_id": equipo.id, "fecha_hora": momento, "fase": fase, "proceso_id": proceso.id, "fruta": FRUTA,
+                  "analista": None, "cargado_por": CARGADO_POR, "revisar": unir_motivos(*marcas),
+                  "origen": texto_origen(archivo, hoja, fila), **campos}
+        try:
+            nueva = MuestraCentrifuga(**campos)
+        except ValueError as error:
+            reporte.agregar(hoja, fila, "rechazada", f"No se carga la muestra de {fase}: {error}")
+            return
+        if clave in creadas:
+            reporte.agregar(hoja, fila, "rechazada", f"Muestra de {fase} repetida: ya hay una del mismo equipo a la "
+                                                     f"misma hora (fila {creadas[clave]}).")
+            return
+        creadas[clave] = fila
+        if clave in existentes:
+            for k, v in campos.items():
+                setattr(existentes[clave], k, v)
+            cargador.resumen["MuestraCentrifuga"]["actualizados"] += 1
+        else:
+            cargador.sesion.add(nueva)
+            existentes[clave] = nueva
+            cargador.resumen["MuestraCentrifuga"]["creados"] += 1
+
+    if codigo is not None:
+        for fase, d in b["primaria"].items():
+            campos = {"operador": normalizar_texto(_texto(emulsion.get("operador")), nombre_propio=True),
+                      "aceite_pct_medido": num(d, "aceite"), "solidos_pct": num(d, "solidos"),
+                      "observacion": _texto(d.get("observaciones"))}
+            if fase == "emulsion":
+                campos["caudal_lh"] = num(d, "caudal")
+            if fase == "fase_liviana":
+                campos["cp_liviana_bar"] = num(d, "cp")
+            if fase == "fase_pesada":
+                campos["cp_pesada_bar"] = num(d, "cp")
+            if fase == "descarga":
+                t_min = num(d, "t_min")
+                campos["t_descarga_s"] = None if t_min is None else t_min * 60
+            if all(v is None for k, v in campos.items() if k not in ("operador", "observacion")):
+                continue
+            guardar(codigo, fase, campos, b["filas"].get(fase, b["fila"]))
+        liviana, pesada = b["primaria"].get("fase_liviana", {}), b["primaria"].get("fase_pesada", {})
+        referencias.append({"hoja": hoja, "fila": b["fila"], "codigo": codigo, "fecha_hora": momento,
+                            "eficiencia_planilla": num(emulsion, "eficiencia"),
+                            "caudal_liviana_planilla": num(liviana, "caudal"), "caudal_pesada_planilla": num(pesada, "caudal")})
+    for fase, d in b["pulidora"].items():
+        aceite, t_min = num(d, "aceite"), num(d, "t_min")
+        if aceite is None and t_min is None:
+            continue
+        guardar(PULIDORA, fase, {"operador": normalizar_texto(_texto(emulsion.get("operador")), nombre_propio=True),
+                                 "aceite_pct_medido": aceite, "t_descarga_s": None if t_min is None else t_min * 60,
+                                 "observacion": _texto(d.get("observaciones"))}, b["filas"].get(fase, b["fila"]))
+    if notas:
+        reporte.agregar(hoja, b["fila"], "corregida", " ".join(notas))
+    if b["nota_fecha"]:
+        reporte.agregar(hoja, b["fila"], "corregida", f"Fecha {momento:%d/%m/%Y %H:%M}: {b['nota_fecha']}.")
+    return codigo is not None or not primaria_con_datos
+
+
+def comparar_referencias(referencias: list[dict], balance) -> "pd.DataFrame":
+    """Eficiencia y caudales de fase liviana y pesada de la planilla contra los de la app (balance_por_muestreo), por
+    muestreo de la primaria. Columnas: codigo, fecha_hora, temporada, de la planilla (…_planilla, eficiencia en %) y de
+    la app (eficiencia_app, caudal_liviana_app, caudal_pesada_app) y las diferencias app − planilla."""
+    import pandas as pd
+    refs = pd.DataFrame(referencias)
+    if refs.empty:
+        return refs
+    refs["eficiencia_planilla"] = refs["eficiencia_planilla"] * 100
+    app = balance[["codigo", "fecha_hora", "eficiencia_pct", "caudal_liviana", "caudal_pesada"]].rename(columns={
+        "eficiencia_pct": "eficiencia_app", "caudal_liviana": "caudal_liviana_app", "caudal_pesada": "caudal_pesada_app"})
+    tabla = refs.merge(app, on=["codigo", "fecha_hora"], how="left")
+    tabla["temporada"] = tabla["fecha_hora"].dt.year
+    for que in ("eficiencia", "caudal_liviana", "caudal_pesada"):
+        tabla[f"dif_{que}"] = tabla[f"{que}_app"] - tabla[f"{que}_planilla"]
+    return tabla
 
 
 def importar_smni(sesion: Session, ruta: Path = RUTA_EXCEL, planta: str = PLANTA, solo_nuevos: bool = False,
@@ -497,9 +759,12 @@ def importar_smni(sesion: Session, ruta: Path = RUTA_EXCEL, planta: str = PLANTA
         sesion.expire_all()
         reporte.agregar("—", 0, "aviso", f"--reemplazar: se borraron {borrados} registros cargados antes por el importador.")
     resumen = {tabla: {"creados": 0, "actualizados": 0, "sin_cambios": 0, "con_diferencias": 0}
-               for tabla in ("Proceso", "AnalisisScott", "LecturaOperacion", "RegistroProduccion")}
+               for tabla in ("Proceso", "AnalisisScott", "LecturaOperacion", "RegistroProduccion", "MuestraCentrifuga")}
     cargador = _Cargador(sesion, la_planta, resumen, reporte, solo_nuevos)
     cuentas = importar_laboratorio(libro, ruta.name, la_planta, cargador, reporte)
+    cuentas_cen, referencias = importar_centrifugas(libro, ruta.name, la_planta, cargador, reporte, sesion)
+    cuentas |= cuentas_cen
+    reporte.referencias = referencias
     if guardar:
         sesion.commit()
     else:
@@ -510,7 +775,8 @@ def importar_smni(sesion: Session, ruta: Path = RUTA_EXCEL, planta: str = PLANTA
 def texto_resumen(resumen: dict, reporte: Reporte, cuentas: dict, simulado: bool = False) -> str:
     lineas = [f"Importación de SMNI{' (SIMULACIÓN: no se guardó nada)' if simulado else ''}"]
     for hoja, c in cuentas.items():
-        lineas.append(f"  {hoja}: {c['pares']} pares con datos, {c['rechazados']} rechazados")
+        lineas.append(f"  {hoja}: {c.get('pares', c.get('bloques'))} {'pares' if 'pares' in c else 'bloques'} con datos, "
+                      f"{c['rechazados']} rechazados")
     for tabla, c in resumen.items():
         lineas.append(f"  {tabla + ':':<20}{c['creados']:>6} creados, {c['actualizados']:>6} actualizados"
                       + (f", {c['sin_cambios']} sin cambios, {c['con_diferencias']} con diferencias (no se aplican)"
@@ -535,3 +801,5 @@ if __name__ == "__main__":
                                                   guardar=not opciones.simular, reemplazar=opciones.reemplazar)
     reporte.guardar(RUTA_REPORTE)
     print(texto_resumen(resumen, reporte, cuentas, simulado=opciones.simular))
+    if not opciones.simular:
+        print(texto_referencias(guardar_referencias(reporte.referencias)))

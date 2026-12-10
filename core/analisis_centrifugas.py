@@ -80,12 +80,12 @@ def tabla_muestras(sesion: Session, planta_id: int, desde=None, hasta=None) -> p
     """Una fila por muestra de centrífuga de la planta (COLUMNAS_MUESTRAS + fecha_produccion y turno).
 
     aceite_pct (%): (mL − blanco) × N × factor_aceite_emulsion / g si la muestra se tituló (titulada=True);
-    si no, el % anotado (aceite_pct_medido: fase liviana o valor pegado). copiada: revisar dice "copiada de la
+    si no, el % anotado (aceite_pct_medido: fase liviana, valor pegado o valor reportado); el factor se pide solo si
+    hay alguna muestra titulada. copiada: revisar dice "copiada de la
     otra primaria". fecha_produccion y turno, con core.turnos (no se guardan). desde y hasta: solo las muestras con
     desde ≤ fecha_hora < hasta (None: sin límite).
     """
     planta = sesion.get(Planta, planta_id)
-    factor = validar_parametros(planta, ["factor_aceite_emulsion"])["factor_aceite_emulsion"]
     filas = sesion.execute(
         select(MuestraCentrifuga, Equipo, Proceso.temporada, Proceso.numero)
         .join(Equipo, MuestraCentrifuga.equipo_id == Equipo.id).join(Linea, Equipo.linea_id == Linea.id)
@@ -93,6 +93,10 @@ def tabla_muestras(sesion: Session, planta_id: int, desde=None, hasta=None) -> p
         .where(Linea.planta_id == planta_id,
                *([MuestraCentrifuga.fecha_hora >= desde] if desde is not None else []),
                *([MuestraCentrifuga.fecha_hora < hasta] if hasta is not None else []))).all()
+    # El factor se pide solo si hay alguna muestra titulada: una planta que manda el % (valor reportado, como SMNI)
+    # no lo necesita.
+    tituladas = any(None not in (m.gramos, m.ml, m.normalidad, m.blanco_ml) for m, *_ in filas)
+    factor = validar_parametros(planta, ["factor_aceite_emulsion"])["factor_aceite_emulsion"] if tituladas else None
     registros = []
     for m, e, temporada, proceso in filas:
         titulada = None not in (m.gramos, m.ml, m.normalidad, m.blanco_ml)

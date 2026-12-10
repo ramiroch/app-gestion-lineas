@@ -72,26 +72,28 @@ No se usan: Hoja4, Oil per hour, Sheet3 y las tablas dinámicas.
 
 ## 4. Centrífugas (hojas Oil Centrifuge y Oil Centrifuge 2026)
 
-- Bloques de 4 filas por muestreo: Emulsion, Light phase, Heavy phase, Discharge (columna Stream). Equipo en
-  "Primary centrifuge": **GEA 750** (primaria) y **Alfa Laval 450** (primaria de respaldo, poco uso; "Alfalaval 449" se
-  toma como 450). Bloques sin equipo: se marcan.
-- A la derecha, el bloque de la **pulidora** (Feed, Oil, Heavy phase, Discharge): se importa lo que la app usa de una
-  pulidora (aceite en descarga y tiempo entre descargas).
-- El aceite de cada fase es un valor reportado (`aceite_pct_medido`), marcado "valor reportado" (no es un "valor
-  pegado": no se invalida).
-- "Discharge time [min]" → `t_descarga_s` = min × 60. "Back pressure" de las filas Light y Heavy → CP liviana y CP
-  pesada. "Solids" está en la fila Light (sólidos en la fase liviana): se guarda, pero no se compara con la referencia
-  de sólidos en la emulsión.
-- Se ignoran: "Juice Added", pH de la emulsión de centrífugas, densidades, caudales, kg/h, distribución y eficiencia
-  calculados por la planilla: la app los recalcula con `core/centrifugas.py`. Los de la planilla quedan como referencia en
-  el reporte de importación (diferencia contra la app por temporada).
-- La planilla calcula el caudal de descarga como 16 L × 60 / minutos entre descargas. **Volumen por descarga** de la
-  GEA 750 y la Alfa Laval 450: 16 L (`Equipo.volumen_descarga_l`, nota "supuesto de la planilla, a confirmar con el
-  fabricante").
-- Diferencias de cálculo con la planilla: densidades iguales (0,852·x + 0,997·(1 − x)). En 2026 la planilla da ~0,3 % más
-  de caudal de fase liviana (su balance de masa cierra pero el de aceite no). En 2025, 4 de ~900 eficiencias no son la
-  razón de sus propios kg/h. Se usa el cálculo de la app.
-- 2025 tiene muchos bloques prellenados vacíos (septiembre): solo se importan los que tienen algún dato.
+- Bloques de 4 filas por muestreo: Emulsion, Light phase, Heavy phase, Discharge (columna Stream). Solo se importan los
+  bloques con algún aceite anotado: 2025 trae ~8.500 bloques prellenados (tiempo de descarga, densidad y caudal de
+  descarga) y solo ~1.400 con muestras. Equipo en "Primary centrifuge": **GEA 750** → SMN-CEN-01 y **Alfa Laval 450**
+  → SMN-CEN-02 ("Alfalaval 449" es un error de tipeo: se toma como 450, marcado). Sin equipo: el del bloque anterior
+  del mismo día (el operario lo anota en el primer bloque); si no hay, la única primaria del mes; si ese mes hubo dos,
+  se rechaza la primaria del bloque.
+- A la derecha del segundo "Stream", el bloque de la **pulidora** (Feed → emulsión, Oil → fase liviana, Heavy phase,
+  Discharge con su tiempo entre descargas) → SMN-PUL-01.
+- Fechas: misma lógica que el laboratorio (control de secuencia, bloques copiados afuera, mismas marcas).
+- El aceite de cada fase es un valor reportado (`aceite_pct_medido`, sin titulación): no es un "valor pegado" y no se
+  invalida. `tabla_muestras` pide el factor de emulsión solo si hay muestras tituladas.
+- "Inlet Flow" de la emulsión → caudal de emulsión; "Discharge time [min]" → `t_descarga_s` = min × 60; "Back
+  pressure" de las filas Light y Heavy → CP liviana y CP pesada; "Solids" en la fila donde aparece (2025 sobre todo en
+  la pesada, 2026 en la liviana; "0,5%" se lee como 0,5).
+- No se importan: "Inlet Flow" de las filas Light, Heavy y Discharge (calculados por la planilla), "Flowrate (L/hr)"
+  (vale 100 casi siempre: no es una medición), densidades, kg/h, distribución, "Juice Added" y pH de la emulsión.
+- Volumen por descarga de GEA 750 y Alfa Laval 450: 16 L (supuesto de la planilla, a confirmar con el fabricante).
+- Referencias: la eficiencia y los caudales de fase liviana y pesada de la planilla se comparan con el balance de la
+  app en `data/referencias_centrifugas_smni.csv` (`guardar_referencias`). Mediana de la eficiencia, planilla / app:
+  2025 GEA 750 85,60 / 85,38 % (−0,27), Alfa Laval 87,39 / 86,97 %; 2026 GEA 750 86,24 / 85,97 % (−0,28), Alfa Laval
+  85,54 / 85,23 %. Caudal de fase liviana casi igual (−0,5 L/h); fase pesada −96 a −119 L/h: la app resta el caudal de
+  descarga (16 L × 60 / 8–10 min), la planilla no.
 
 ## 5. Producción (Yields) y paradas (DT)
 

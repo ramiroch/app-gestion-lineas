@@ -188,3 +188,82 @@ def test_entrada_fuera_de_rango_queda_fuera_de_los_calculos_y_reemplazar(sesion,
     assert entradas.loc[datetime(2026, 5, 3, 7), "aceite_fruta"] == 5.2
     resumen = importar_smni(sesion, ruta, planta=planta.nombre, reemplazar=True)[0]
     assert resumen["AnalisisScott"]["creados"] == 4 and len(sesion.scalars(select(AnalisisScott)).all()) == 4
+
+
+def _planilla_centrifugas(ruta, filas_2025, filas_2026):
+    """Las hojas de laboratorio vacías y las de centrífugas (2025: encabezado en la fila 4 con la leyenda en la
+    columna A; 2026: fila 1), con la primaria a la izquierda y la pulidora a la derecha del segundo "Stream"."""
+    _planilla(ruta, [], [])
+    from openpyxl import load_workbook
+    libro = load_workbook(ruta)
+    primaria = ["Date ", "Time", "Operator", "Stream", "Primary centrifuge", "Inlet Flow [l/h]", "Density [kg/l]",
+                "Oil Content [%]", "Emulsion pH", "Juice Added [Ltrs]", "Discharge time [min]", "Solids", "Back pressure",
+                "Flowrate (L/hr)", "Oil [kg/h]", "Oil stream distribution", "Centrifuge Effciency", "Observations"]
+    pulidora = ["Stream", "Oil Content [%]", "Discharge Time [min]", "Density [kg/l]", "Oil [kg/h]"]
+    hoja = libro.create_sheet("Oil Centrifuge")
+    hoja.append([])
+    hoja.append([None, "CENTRIFUGE CONTROL"])
+    hoja.append([])
+    hoja.append(["GEA 750", *primaria, None, None, None, *pulidora])
+    for fila in filas_2025:
+        hoja.append([None, *fila])
+    hoja = libro.create_sheet("Oil Centrifuge 2026")
+    hoja.append([*primaria, None, None, None, *pulidora])
+    for fila in filas_2026:
+        hoja.append(fila)
+    libro.save(ruta)
+    return ruta
+
+
+def _bloque(fecha, hora, equipo, emulsion, liviana, pesada, descarga, t_min=8, pulidora=None):
+    """Las 4 filas de un muestreo (18 columnas de la primaria, 3 vacías y la pulidora)."""
+    vacias = [None] * 3
+    pul = pulidora or {}
+    def fila(stream, otros, aceite, pul_stream):
+        base = [fecha, hora, "Abongile" if stream == "Emulsion" else None, stream, equipo if stream == "Emulsion" else None,
+                otros.get("caudal"), None, aceite, None, None, otros.get("t"), otros.get("solidos"), otros.get("cp"),
+                100, None, None, otros.get("ef"), None]
+        return [*base, *vacias, pul_stream, pul.get(pul_stream), pul.get("t") if pul_stream == "Discharge" else None]
+    return [fila("Emulsion", {"caudal": 12000, "ef": 0.85}, emulsion, "Feed"),
+            fila("Light phase", {"cp": 1.5, "solidos": "0,5%"}, liviana, "Oil"),
+            fila("Heavy phase", {"cp": 6}, pesada, "Heavy phase"),
+            fila("Discharge", {"t": t_min}, descarga, "Discharge")]
+
+
+def test_importar_centrifugas(sesion, planta, tmp_path):  # noqa: F811
+    from core.models import Equipo, Linea, MuestraCentrifuga
+    linea = sesion.scalars(select(Linea)).first()
+    for codigo, nombre, tipo, numero in (("SMN-CEN-01", "GEA 750", "Centrífuga primaria", 11),
+                                         ("SMN-CEN-02", "Alfa Laval 450", "Centrífuga primaria", 12),
+                                         ("SMN-PUL-01", "Pulidora", "Pulidora", 11)):
+        sesion.add(Equipo(codigo=codigo, nombre=nombre, tipo=tipo, numero=numero, linea=linea, volumen_descarga_l=16))
+    sesion.commit()
+    d = datetime(2026, 5, 3)
+    filas_2026 = [*_bloque(d, time(8, 0), "GEA 750", 0.8, 82, 0.03, 1.6, pulidora={"Feed": 82, "Oil": 99, "Discharge": 2.4,
+                                                                                    "t": 20}),
+                  *_bloque(d, time(10, 0), None, 0.9, 85, 0.05, 0.2),             # sin equipo: el del bloque anterior
+                  *_bloque(d, time(10, 0), None, 0.9, 85, 0.05, 0.2),             # copiado
+                  *_bloque(d, time(12, 0), "Alfalaval 449", 0.7, 80, 0.04, 0.3),  # error de tipeo: Alfa Laval 450
+                  *_bloque(d, time(14, 0), "GEA 750", None, None, None, None)]    # prellenado vacío
+    ruta = _planilla_centrifugas(tmp_path / "smni.xlsx", [], filas_2026)
+    resumen, reporte, cuentas = importar_smni(sesion, ruta, planta=planta.nombre)
+    assert cuentas["Oil Centrifuge 2026"] == {"bloques": 4, "rechazados": 1}
+    muestras = sesion.scalars(select(MuestraCentrifuga)).all()
+    por = {(m.equipo.codigo, m.fecha_hora.hour, m.fase): m for m in muestras}
+    assert por[("SMN-CEN-01", 8, "emulsion")].caudal_lh == 12000 and por[("SMN-CEN-01", 8, "emulsion")].aceite_pct_medido == 0.8
+    assert por[("SMN-CEN-01", 8, "fase_liviana")].cp_liviana_bar == 1.5 and por[("SMN-CEN-01", 8, "fase_liviana")].solidos_pct == 0.5
+    assert por[("SMN-CEN-01", 8, "descarga")].t_descarga_s == 480 and por[("SMN-CEN-01", 8, "fase_pesada")].cp_pesada_bar == 6
+    assert "bloque anterior del día" in por[("SMN-CEN-01", 10, "emulsion")].revisar
+    assert "tomado como Alfa Laval 450" in por[("SMN-CEN-02", 12, "emulsion")].revisar
+    assert por[("SMN-PUL-01", 8, "descarga")].t_descarga_s == 1200 and por[("SMN-PUL-01", 8, "fase_liviana")].aceite_pct_medido == 99
+    assert por[("SMN-CEN-01", 8, "emulsion")].analista is None and por[("SMN-CEN-01", 8, "emulsion")].operador == "Abongile"
+    assert any("Bloque copiado" in f[3] for f in reporte.filas)
+    assert [r["eficiencia_planilla"] for r in reporte.referencias][:1] == [0.85]
+    from core.analisis_centrifugas import balance_por_muestreo, por_muestreo, tabla_muestras
+    from core.importar_smni import comparar_referencias
+    planta.factor_aceite_emulsion = None                      # sin titulación no hace falta el factor
+    sesion.commit()
+    balance = balance_por_muestreo(por_muestreo(tabla_muestras(sesion, planta.id)))
+    comparacion = comparar_referencias(reporte.referencias, balance).set_index("fecha_hora")
+    fila = comparacion.loc[datetime(2026, 5, 3, 8)]
+    assert fila["eficiencia_planilla"] == 85 and 90 < fila["eficiencia_app"] < 100 and fila["temporada"] == 2026
