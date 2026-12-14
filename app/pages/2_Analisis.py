@@ -32,7 +32,7 @@ from core.cambios_operativos import marcas
 from core.mensual import (cajas_por_mes, eficiencia_eboe_planta_por_mes, eficiencia_proceso_por_mes, eje_de_meses,
                           etiqueta_mes, mes_de, por_mes_y_eboe)
 from core.parametros import ParametrosIncompletos
-from core.programa import (N_MINIMO, N_MINIMO_RANKING, combinaciones, de_combinaciones, frase_programa, frase_uso, numero_programa,
+from core.programa import (N_MINIMO, N_MINIMO_RANKING, combinaciones, tipo_de_los_datos, de_combinaciones, frase_programa, frase_uso, numero_programa,
                            grilla, mejores_y_peores, rallado_por_programa, uso_de_programas)
 from core.proceso import (INDICADORES_EBOE, INDICADORES_TOTALES, comparar_resumenes, filtrar_produccion,
                           medias_periodo, turnos_sin_aprobar,
@@ -42,12 +42,15 @@ from core.repetidas import sin_entradas_repetidas
 from descargas import Descargas
 from pestana_factores import pestana_factores
 from presentacion import en_presentacion
-from filtros import (barra_filtros, cambios_planta, casilla_repetidas, produccion_con_borradores, ultima_fecha_planta, filtros_elegidos, planta_elegida, produccion_planta, rango_planta,
+from core.aplicabilidad import PARADAS, PLC
+from core.paradas import con_parada, del_periodo, horas_por_motivo_y_mes
+from core.volatilizacion import FRUTA_MINIMA_DIA, eficiencias_por_dia
+from filtros import (agrupacion_de_planta, aplica_planta, paradas_planta, barra_filtros, cambios_planta, casilla_repetidas, produccion_con_borradores, ultima_fecha_planta, filtros_elegidos, planta_elegida, produccion_planta, rango_planta,
                      tabla_emulsion_planta, tabla_planta, toneladas_planta)
 from graficos import (PALETA, barras_uso, boxplot, boxplot_mensual, boxplot_temporadas, burbujas, columnas_mensuales,
                       columnas_mensuales_series, combinaciones_de_puntos,
                       contorno, dispersion_por_eboe, histograma,
-                      histograma_grupos, intervalos, marcar_cambios, superficie)
+                      histograma_grupos, intervalos, marcar_cambios, serie_diaria_con_paradas, superficie)
 
 
 def porcentaje(fraccion, decimales: int = 1) -> str:
@@ -87,6 +90,7 @@ def pestana_periodo(datos: pd.DataFrame, registro: Descargas) -> None:
     if datos.empty:
         st.info("No hay muestras con estos filtros.")
         return
+    todos = datos
     medias = medias_periodo(datos, toneladas_planta(planta_elegida()))     # las mismas del Inicio
     columnas = st.columns(4)
     tarjeta(columnas[0], "Aceite en fruta entrada", medias["entrada"], kg_t)
@@ -138,6 +142,37 @@ def pestana_periodo(datos: pd.DataFrame, registro: Descargas) -> None:
     st.caption("LI = Q1 − 1,5·IQR · LS = Q3 + 1,5·IQR · cuartiles con el método de Minitab.")
 
     bloque_evolucion_mensual(datos, registro)
+    if not aplica_planta(planta_elegida())[PARADAS]:
+        bloque_paradas(todos, registro)
+
+
+def bloque_paradas(datos: pd.DataFrame, registro: Descargas) -> None:
+    """Horas sin procesar por motivo y mes del período, y la eficiencia por día con los días de parada en gris."""
+    filtros = filtros_elegidos()
+    st.subheader("Paradas de planta")
+    paradas = del_periodo(paradas_planta(planta_elegida()), filtros.desde, filtros.hasta)
+    tabla_paradas = horas_por_motivo_y_mes(paradas)
+    if tabla_paradas.empty:
+        st.info("No hubo paradas en el período.")
+        return
+    st.caption("Horas sin procesar por motivo y mes del día de producción (registro de paradas, un dato por día; no "
+               "depende del turno ni del eBOE elegidos). Días: días con parada de ese motivo.")
+    vista = tabla_paradas.reset_index()
+    registro.tabla(vista.style.format(precision=1, decimal=",", thousands=".", na_rep="—")
+                   .format(precision=0, subset=["Días"]), "Horas sin procesar por motivo y mes")
+    pares = pares_con_emulsion(datos, SIN_EMULSION)
+    produccion = filtrar_produccion(produccion_planta(planta_elegida()), filtros)
+    dias = eficiencias_por_dia(pares, None, toneladas_planta(planta_elegida()), produccion)
+    if dias.empty:
+        return
+    con = con_parada(paradas)
+    st.caption("Banda gris: día con parada (motivo y horas en el tooltip). La eficiencia de proceso, solo en los días "
+               f"con {numero(FRUTA_MINIMA_DIA, 0)} t o más. El cruce con la eficiencia, en Sistema › Paradas.")
+    registro.grafico(serie_diaria_con_paradas(dias, "eficiencia_eboe", "Eficiencia eBOE", "Eficiencia eBOE (%)", "%", 1,
+                                              con), "Eficiencia eBOE por día y paradas")
+    registro.grafico(serie_diaria_con_paradas(dias, "eficiencia_proceso", "Eficiencia de proceso",
+                                              "Eficiencia de proceso (%)", "%", 1, con),
+                     "Eficiencia de proceso por día y paradas")
 
 
 COLOR_EFICIENCIA_EBOE, COLOR_EFICIENCIA_PROCESO = PALETA[0], PALETA[2]   # azul y verde de la paleta
@@ -448,6 +483,15 @@ def tabla_ranking(ranking: pd.DataFrame) -> pd.DataFrame:
     })
 
 
+def tipo_de_programas() -> str:
+    """Tipo de los programas de la planta ("N" o "número"), de sus grupos de programa; sin grupos definidos, el de
+    los programas anotados."""
+    try:
+        return agrupacion_de_planta(planta_elegida())["grupos_programa"][0]["tipo"]
+    except ParametrosIncompletos:
+        return tipo_de_los_datos(datos["programa"].dropna().unique())
+
+
 def pestana_programa(datos: pd.DataFrame, registro: Descargas) -> None:
     st.caption("Respeta todos los filtros de la barra. Eficiencia = promedio simple de los pares de cada "
                f"combinación de eBOE, programa y MTPH. Las combinaciones con N < {N_MINIMO} se ven tenues y no "
@@ -457,13 +501,14 @@ def pestana_programa(datos: pd.DataFrame, registro: Descargas) -> None:
     except ParametrosIncompletos:
         emulsion = pd.DataFrame(columns=["eboe", "fecha_hora", "aceite_emulsion"])
     pares = pares_con_emulsion(datos, emulsion)
-    combos = combinaciones(pares)
+    tipo = tipo_de_programas()
+    combos = combinaciones(pares, tipo=tipo)
     if combos.empty:
         st.info("No hay pares con programa y MTPH con estos filtros.")
         return
 
     st.subheader("Eficiencia según MTPH y programa")
-    figura, claves = burbujas(combos)
+    figura, claves = burbujas(combos, tipo)
     clave = f"burbujas_{st.session_state.get(CLAVE_VERSION_BURBUJAS, 0)}"
     evento = registro.grafico(figura, "Burbujas programa y MTPH", on_select="rerun",
                               selection_mode=("points", "box", "lasso"), key=clave)
@@ -479,7 +524,7 @@ def pestana_programa(datos: pd.DataFrame, registro: Descargas) -> None:
         st.markdown(f"**Muestras de {nombres}** (N {numero(len(muestras), 0)})")
         registro.tabla(tabla_muestras(muestras), "Muestras elegidas")
         st.info("El resto de la pestaña muestra solo las combinaciones elegidas.")
-        combos = combinaciones(muestras)
+        combos = combinaciones(muestras, tipo=tipo)
 
     st.subheader("Resumen por eBOE")
     for eboe in sorted(combos["eboe"].unique()):
@@ -488,13 +533,14 @@ def pestana_programa(datos: pd.DataFrame, registro: Descargas) -> None:
     st.subheader("Superficie y contorno")
     opciones = [f"eBOE {e}" for e in sorted(combos["eboe"].unique())]
     eboe = int(st.selectbox("eBOE", opciones, key="programa_eboe").removeprefix("eBOE "))
-    mtph, programas, eficiencia, n = grilla(combos, eboe)
+    mtph, programas, eficiencia, n = grilla(combos, eboe, tipo)
     if len(mtph) < 2 or (~pd.isna(eficiencia)).any(axis=0).sum() < 2:
         st.info(f"Para la superficie hacen falta al menos 2 MTPH y 2 programas con N ≥ {N_MINIMO} en el eBOE {eboe}.")
     else:
         izquierda, derecha = st.columns(2)
-        registro.grafico(superficie(mtph, programas, eficiencia, n, eboe), f"Superficie eBOE {eboe}", donde=izquierda)
-        registro.grafico(contorno(mtph, programas, eficiencia, n, eboe), f"Contorno eBOE {eboe}", donde=derecha)
+        registro.grafico(superficie(mtph, programas, eficiencia, n, eboe, tipo), f"Superficie eBOE {eboe}",
+                         donde=izquierda)
+        registro.grafico(contorno(mtph, programas, eficiencia, n, eboe, tipo), f"Contorno eBOE {eboe}", donde=derecha)
         st.caption(f"Solo celdas con N ≥ {N_MINIMO}; las vacías quedan sin color. En el contorno, los puntos "
                    "marcan las celdas con datos: entre ellas el color es interpolado.")
 
@@ -515,16 +561,17 @@ def bloque_uso_programas(datos: pd.DataFrame, registro: Descargas) -> None:
     st.caption("Con los filtros de la barra (no con la selección de burbujas). \"Del tiempo\" = % de pares "
                "entrada/salida, que son aproximadamente una muestra por hora. El rallado es el de la fruta de salida.")
     pares = pares_con_emulsion(datos, pd.DataFrame(columns=["eboe", "fecha_hora", "aceite_emulsion"]))
-    uso = uso_de_programas(pares)
+    tipo = tipo_de_programas()
+    uso = uso_de_programas(pares, tipo)
     if uso.empty:
         st.info("No hay pares con programa con estos filtros.")
         return
     for eboe in sorted(uso["eboe"].unique()):
-        st.markdown("- " + frase_uso(pares, eboe))
-    registro.grafico(barras_uso(uso), "Uso de programas")
+        st.markdown("- " + frase_uso(pares, eboe, tipo))
+    registro.grafico(barras_uso(uso, tipo), "Uso de programas")
 
     st.markdown("##### Rallado de la fruta de salida por programa")
-    rallado = rallado_por_programa(pares)
+    rallado = rallado_por_programa(pares, tipo)
     if rallado.empty:
         st.info("No hay pares con rallado cargado con estos filtros.")
         return
@@ -734,6 +781,11 @@ if filtros_elegidos() is None:      # la planta no tiene análisis: la barra ya 
     st.stop()
 
 def pestana_programa_completa(registro: Descargas) -> None:
+    if aplica_planta(planta_elegida())[PLC]:        # sin PLC: lo anotado por el laboratorio
+        st.caption("Programa y MTPH anotados en la planilla del laboratorio (la planta no tiene datos del PLC).")
+        pestana_programa(datos, registro)
+        bloque_uso_programas(datos, registro)
+        return
     fuente = st.radio("Fuente del programa y la MTPH", FUENTES, horizontal=True, key="programa_fuente")
     con_datos = con_fuente(datos, fuente)
     if fuente == "PLC":

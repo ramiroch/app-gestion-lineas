@@ -46,12 +46,16 @@ def cp_liviana_por_muestreo(muestras: pd.DataFrame) -> pd.DataFrame:
 
 def datos_primarias(balance: pd.DataFrame, cp: pd.DataFrame | None = None, personas: pd.DataFrame | None = None
                     ) -> pd.DataFrame:
-    """Balances de las primarias con eficiencia válida (sin copiados ni fuera de rango físico), con la CP liviana
+    """Balances de las primarias con eficiencia válida (sin copiados, fuera de rango físico ni primarias no
+    identificadas: el análisis se ajusta por equipo), con la CP liviana
     (cp_liviana_por_muestreo) y el químico y el operador (core.personas.personas_centrifugas) si se pasan. Agrega
     mes (nombre del mes calendario), aceite_rango (cuartil del aceite en la emulsión, cortes de todos los datos) y
     caudal_desde (inicio del rango de ANCHO_CAUDAL L/h). equipo, temporada y turno como texto."""
+    sin_identificar = (balance["sin_identificar"].fillna(False).astype(bool) if "sin_identificar" in balance
+                       else pd.Series(False, index=balance.index))
     datos = balance[(balance["tipo"] == PRIMARIA) & ~balance["copiada"].fillna(False).astype(bool)
-                    & ~balance["fuera_fisico"].fillna(False).astype(bool) & balance["eficiencia_pct"].notna()].copy()
+                    & ~balance["fuera_fisico"].fillna(False).astype(bool) & balance["eficiencia_pct"].notna()
+                    & ~sin_identificar].copy()
     for extra in (cp, personas):
         if extra is not None and not extra.empty:
             datos = datos.drop(columns=[c for c in extra if c not in ("codigo", "fecha_hora")], errors="ignore").merge(

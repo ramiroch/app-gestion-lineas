@@ -111,3 +111,13 @@ def test_rango_de_referencia_y_fase_pesada_especifica():
     assert otra["rango_fp_ref"].tolist()[:3] == pytest.approx(tabla["rango_fp_ref"].tolist()[:3])   # ...y el ref no
     assert tabla["fp_especifica"].tolist()[:3] == pytest.approx([9.0 / 11.0, 6.0 / 12.0, 10.0 / 11.0])
     assert pd.isna(tabla.iloc[3]["fp_especifica"]) and pd.isna(tabla.iloc[3]["rango_fp_ref"])    # sin MTPH
+
+
+def test_tabla_sin_balance_para_los_modelos():
+    from core.fase_pesada import tabla_para_modelos, tabla_sin_balance
+    pares = pd.DataFrame({"aceite_fruta": [5.0, 5.0], "eficiencia_par": [0.9, 0.8], "tph": [12.0, 0.0],
+                          "caudal_fase_pesada": [6.0, 6.0], "aceite_emulsion": [0.9, None]})
+    tabla = tabla_sin_balance(pares)
+    assert tabla["fp_especifica"].iloc[0] == 0.5 and pd.isna(tabla["fp_especifica"].iloc[1])   # MTPH 0: vacía
+    assert tabla["removido"].iloc[0] == 4.5 and tabla["rango_fp_ref"].isna().all()
+    assert tabla_para_modelos(pares, None).equals(tabla)

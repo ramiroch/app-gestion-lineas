@@ -165,3 +165,29 @@ def test_leer_grupos_programa():
                           ("10–9", "no válido"), (" ", "vacíos")):
         with pytest.raises(ValueError, match=mensaje):
             leer_grupos_programa(malo)
+
+
+def test_rangos_de_mtph_y_grupos_de_programa_de_la_planta():
+    from core.parametros import (clave_de_rango, etiquetas_mtph, grupo_de_programa, leer_cortes_mtph,
+                                 leer_grupos_programa, rango_mtph_de)
+    assert etiquetas_mtph([11, 12, 13, 14]) == ["≤ 11", "11–12", "12–13", "13–14", "> 14"]    # los de LEDESMA
+    assert etiquetas_mtph(leer_cortes_mtph("11, 13, 15")) == ["≤ 11", "11–13", "13–15", "> 15"]
+    assert [rango_mtph_de(v, [11, 13, 15]) for v in (10, 11, 11.5, 15, 15.1, None, math.nan)] == [
+        "≤ 11", "≤ 11", "11–13", "13–15", "> 15", None, None]
+    limon = leer_grupos_programa("≤ 9; 9,5–10,5; ≥ 11")
+    assert [grupo_de_programa(p, limon) for p in ("8", "9,5", "10,5", "12,5", "N4", None, "")] == [
+        "≤ 9", "9,5–10,5", "9,5–10,5", "≥ 11", None, None, None]          # un N nunca se convierte
+    naranja = leer_grupos_programa("N0–N3; N4–N5; N6–N9")
+    assert [grupo_de_programa(p, naranja) for p in ("N0", "N5", "N9", "6")] == ["N0–N3", "N4–N5", "N6–N9", None]
+    assert sorted(["≥ 11", "9,5–10,5", "≤ 9"], key=clave_de_rango) == ["≤ 9", "9,5–10,5", "≥ 11"]
+    assert sorted(["> 14", "11–12", "≤ 11"], key=clave_de_rango) == ["≤ 11", "11–12", "> 14"]
+    assert sorted(["N6–N9", "N0–N3"], key=clave_de_rango) == ["N0–N3", "N6–N9"]
+
+
+def test_agrupacion_de_la_planta():
+    from core.parametros import agrupacion_planta
+    planta = Planta(nombre="Sur", pais="X", grupos_programa="≤ 9; 9,5–10,5; ≥ 11", cortes_mtph="11, 13, 15")
+    agrupacion = agrupacion_planta(planta)
+    assert agrupacion["cortes_mtph"] == [11, 13, 15] and agrupacion["grupos_programa"][0]["tipo"] == "número"
+    with pytest.raises(ParametrosIncompletos, match="los cortes de MTPH"):
+        agrupacion_planta(Planta(nombre="Sur", pais="X", grupos_programa="≤ 9; ≥ 11"))

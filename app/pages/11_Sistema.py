@@ -23,6 +23,8 @@ cada tabla Excel y cada pestaña "Descargar todo".
 Solo muestra: la lógica está en core/fase_pesada.py, core/volatilizacion.py, core/efectos.py y core/muestreo.py.
 """
 
+from datetime import timedelta
+
 import pandas as pd
 import streamlit as st
 
@@ -38,7 +40,7 @@ from core.efectos import (AYUDA_CAPTADO, CARGAS, EXPLICACION_MEDIA_AJUSTADA, NOM
 from core.inicio import SIN_EMULSION
 from core.emulsion import ZONAS, dilucion_por_turno, pct_sobre_mediana, resumen_dilucion, resumen_zonas, zonas
 from core.estadistica import es_outlier_iqr
-from core.fase_pesada import CLAVES_TURNO, mediana_por, tabla_fase_pesada
+from core.fase_pesada import CLAVES_TURNO, mediana_por, tabla_fase_pesada, tabla_para_modelos
 from core.formato import con_signo, numero, texto_p
 from core.parametros import ParametrosIncompletos
 from core.personas import (ACLARACION, AJUSTE_EBOE, AJUSTE_PRIMARIA, N_MINIMO, NOMBRES_GRUPO, UMBRAL_SESGO_PCT,
@@ -50,10 +52,15 @@ from core.muestreo import AVISO as AVISO_MUESTREO, ERROR_CARGA as ERROR_CARGA_MU
 from core.muestreo import diferencia_por_eboe, eficiencia_por_calibre, frase_muestreo, pares_calibre, prueba_pareada
 from core.proceso import filtrar_produccion, turnos_sin_aprobar
 from core.repetidas import sin_entradas_repetidas
-from core.volatilizacion import (HIPOTESIS, RANGOS_FP, eficiencia_eboe_por_turno, eficiencias_por_dia,
+from core.volatilizacion import (FRUTA_MINIMA_DIA, HIPOTESIS, RANGOS_FP, eficiencia_eboe_por_turno, eficiencias_por_dia,
                                  medias_por_rango)
 from descargas import Descargas
-from filtros import (barra_filtros, cambios_planta, rango_planta, casilla_repetidas, centrifugas_planta, filtros_elegidos, motor,
+from core.aplicabilidad import BRIX, PARADAS
+from core.models import Planta
+from core.paradas import (OTROS_TURNOS, SIN_PARADA, categorias_de_dias, categorias_de_turnos, comparar_con_paradas,
+                          con_parada, del_periodo, eficiencia_por_turno, meses_con_paradas, solo_meses,
+                          turno_de_la_parada, orden_turnos as orden_turnos_planta)
+from filtros import (agrupacion_de_planta, aplica_planta, paradas_planta, tabla_planta, parametros_balance_o_nada, barra_filtros, cambios_planta, rango_planta, casilla_repetidas, centrifugas_planta, filtros_elegidos, motor,
                      mostrar_personas_planta, operadores_planta,
                      parametros_fase_pesada_planta, planta_elegida, produccion_con_borradores, produccion_planta,
                      tabla_emulsion_planta, tolerancia_calibre_planta, toneladas_planta,
@@ -279,6 +286,22 @@ def pestana_volatilizacion(registro: Descargas) -> None:
             "Outlier (IQR)": marcados["outlier"].map({True: "sí", False: ""})}), "Eficiencia de proceso por día")
 
 
+def parametros_modelos() -> dict | None:
+    """{"balance": parámetros del balance de fase pesada o None, "agrupacion": grupos de programa y cortes de MTPH} de
+    la planta para los modelos. Sin el balance, los modelos usan la fase pesada específica (caudal del laboratorio /
+    MTPH) y se avisa; sin la agrupación, avisa y devuelve None (no hay modelo)."""
+    try:
+        agrupacion = agrupacion_de_planta(planta_elegida())
+    except ParametrosIncompletos as error:
+        st.warning(str(error))
+        return None
+    balance = parametros_balance_o_nada(planta_elegida())
+    if balance is None:
+        st.caption("La planta no tiene los parámetros del balance de fase pesada: el modelo usa la fase pesada "
+                   "específica (caudal del laboratorio / MTPH); el rango de fase pesada no se calcula.")
+    return {"balance": balance, "agrupacion": agrupacion}
+
+
 def datos_para_modelo(parametros: dict, clave: str, respuesta: str) -> pd.DataFrame:
     """Pares (core.efectos.preparar_datos; sin las entradas repetidas salvo que se marque la casilla, porque el modelo
     compara eBOE) o, para el aceite captado, un registro por turno (las centrífugas, con la barra de filtros)."""
@@ -294,8 +317,9 @@ def datos_para_modelo(parametros: dict, clave: str, respuesta: str) -> pd.DataFr
                    "muestreo sin los copiados; mediana de cada primaria en el turno, sumadas). En %: dividido por el "
                    "aceite removido por los eBOE (Σ MTPH × aceite en fruta de entrada × eficiencia, kg/h). En kg/MT: "
                    "dividido por la MTPH total de los eBOE. Un registro por turno.")
-        turnos = datos_por_turno(preparar_datos(tabla_fase_pesada(pares, parametros)),
-                                 captado_por_turno(balance, modos))
+        turnos = datos_por_turno(preparar_datos(tabla_para_modelos(pares, parametros["balance"]),
+                                                parametros["agrupacion"]),
+                                 captado_por_turno(balance, modos), parametros["agrupacion"])
         if respuesta == "captado_pct" and not turnos.empty:
             mas_de_100 = int((turnos["captado_pct"] > 100).sum())
             st.caption(f"{numero(mas_de_100, 0)} de {numero(int(turnos['captado_pct'].notna().sum()), 0)} turnos con "
@@ -305,7 +329,7 @@ def datos_para_modelo(parametros: dict, clave: str, respuesta: str) -> pd.DataFr
     if not incluir:
         pares = sin_entradas_repetidas(pares)
         st.caption("Sin las entradas repetidas en varios eBOE (posible copia): el modelo compara eBOE.")
-    return preparar_datos(tabla_fase_pesada(pares, parametros))
+    return preparar_datos(tabla_para_modelos(pares, parametros["balance"]), parametros["agrupacion"])
 
 
 def elegir_respuesta(clave: str) -> str:
@@ -333,10 +357,8 @@ def tabla_correlaciones(tabla: pd.DataFrame) -> pd.DataFrame:
 
 
 def pestana_efectos(registro: Descargas) -> None:
-    try:
-        parametros = parametros_fase_pesada_planta(planta_elegida())
-    except ParametrosIncompletos as error:
-        st.warning(str(error))
+    parametros = parametros_modelos()
+    if parametros is None:
         return
     respuesta = elegir_respuesta("sistema_efectos_respuesta")
     carga = st.radio("Factor de carga", list(CARGAS), horizontal=True, key="sistema_efectos_carga",
@@ -503,10 +525,8 @@ def mostrar_quiebres(registro: Descargas, quiebres: pd.DataFrame, respuesta: str
 
 
 def pestana_umbral(registro: Descargas) -> None:
-    try:
-        parametros = parametros_fase_pesada_planta(planta_elegida())
-    except ParametrosIncompletos as error:
-        st.warning(str(error))
+    parametros = parametros_modelos()
+    if parametros is None:
         return
     respuesta = elegir_respuesta("sistema_umbral_respuesta")
     info = RESPUESTAS[respuesta]
@@ -596,7 +616,9 @@ def pestana_emulsion(registro: Descargas) -> None:
         st.info("No hay análisis de emulsión con estos filtros.")
         return
     st.markdown("##### °Brix contra pH de la emulsión")
-    if brix is None or brix["maximo"] is None or ph is None or ph["maximo"] is None:
+    if aplica_planta(planta)[BRIX]:                 # la planta no mide el °Brix de la emulsión
+        st.info(aplica_planta(planta)[BRIX])
+    elif brix is None or brix["maximo"] is None or ph is None or ph["maximo"] is None:
         st.warning("Faltan en RangoReferencia el °Brix máximo de la emulsión o el aviso de pH (\"pH emulsión "
                    "(aviso)\"): sin ellos no se pueden marcar las zonas.")
     else:
@@ -735,14 +757,13 @@ def pestana_personas(registro: Descargas) -> None:
                "presentación. Se ve solo si la planta tiene mostrar_personas = sí.")
     anonimo = st.toggle("Anonimizar", value=True, key="sistema_personas_anonimizar",
                         help="Operador A, B, C… y Químico A, B… por cantidad de datos (A = el que tiene más).")
-    try:
-        parametros = parametros_fase_pesada_planta(planta_elegida())
-    except ParametrosIncompletos as error:
-        st.warning(str(error))
+    parametros = parametros_modelos()
+    if parametros is None:
         return
     operadores, personas = operadores_planta(planta_elegida())
     pares = sin_entradas_repetidas(pares_con_emulsion(datos, SIN_EMULSION))
-    eboe = datos_eboe(preparar_datos(tabla_fase_pesada(pares, parametros)), operadores)
+    eboe = datos_eboe(preparar_datos(tabla_para_modelos(pares, parametros["balance"]), parametros["agrupacion"]),
+                      operadores)
     _, balance = centrifugas_planta(planta_elegida())
     if not balance.empty:
         balance = filtrar_centrifugas(balance, filtros_elegidos())
@@ -858,6 +879,70 @@ def tabla_pareada(tabla: pd.DataFrame, variable: str, tolerancia: float | None) 
     return pd.DataFrame(vista)
 
 
+def tabla_cruce(tabla: pd.DataFrame, nombre_base: str) -> pd.DataFrame:
+    """Tabla de core.paradas.comparar_con_paradas para la pantalla."""
+    return pd.DataFrame({
+        "Categoría": tabla["categoria"], "Motivo": tabla["motivo"],
+        "N": tabla["n"].map(lambda v: numero(v, 0) + (" ⚠️" if v < 3 else "")),
+        "Mediana (%)": tabla["mediana"].map(lambda v: numero(v, 1)),
+        f"Diferencia con {nombre_base} (puntos)": tabla["diferencia"].map(lambda v: con_signo(v, 1)),
+        "p (Mann-Whitney)": tabla["p"].map(lambda p: texto_p(p) if pd.notna(p) else "—")})
+
+
+def pestana_paradas(registro: Descargas) -> None:
+    st.caption("Eficiencia de los días y turnos con parada contra los que no tuvieron (medianas, N y Mann-Whitney). "
+               "El registro de paradas trae el día y las horas, no la hora: el turno de la parada se infiere del hueco "
+               "más largo entre muestras del laboratorio ese día (en la parada no se muestrea); si no se distingue del "
+               "paso normal del muestreo, queda «no identificado» y esa parada no entra en la comparación por turno.")
+    planta_id = planta_elegida()
+    with crear_sesion(motor()) as sesion:
+        planta = sesion.get(Planta, planta_id)
+        list(planta.turnos)
+        sesion.expunge(planta)
+    todas = paradas_planta(planta_id)
+    filtros = filtros_elegidos()
+    paradas = del_periodo(todas, filtros.desde - timedelta(days=1) if filtros.desde else None, filtros.hasta)   # la del día anterior: su siguiente
+    if con_parada(paradas).empty:
+        st.info("No hubo paradas en el período.")
+        return
+    pares = pares_con_emulsion(datos, SIN_EMULSION)
+    produccion = filtrar_produccion(produccion_planta(planta_id), filtros)
+    toneladas = toneladas_planta(planta_id)
+    dias = eficiencias_por_dia(pares, None, toneladas, produccion)
+    turnos = eficiencia_por_turno(pares, toneladas, produccion)
+    solo = st.checkbox("Solo los meses con paradas", value=True, key="sistema_paradas_meses",
+                       help="La fruta y la época cambian en la temporada: se comparan los días y turnos de los mismos "
+                            "meses en que hubo paradas.")
+    if solo:
+        meses = meses_con_paradas(paradas)
+        dias, turnos = solo_meses(dias, meses), solo_meses(turnos, meses)
+    con_turno = turno_de_la_parada(paradas, tabla_planta(planta_id)["fecha_hora"], planta)
+    orden = orden_turnos_planta(planta)
+
+    st.markdown("##### Turno de la parada (inferido)")
+    inferidos = con_turno.groupby(["motivo", "turno"]).size().unstack(fill_value=0)
+    registro.tabla(inferidos.reset_index().rename(columns={"motivo": "Motivo"}), "Turno de la parada por motivo")
+    st.caption("Paradas por motivo y turno inferido. Las cortas (por ejemplo, una limpieza de centrífugas de 1–2 h) "
+               "suelen dejar un hueco que no se distingue del muestreo normal: quedan «no identificado».")
+
+    for titulo, valores, categorias, base, claves, nombre_base in (
+            ("Por turno", turnos, categorias_de_turnos(turnos, con_turno, orden), OTROS_TURNOS,
+             ["fecha_produccion", "turno"], "los turnos sin parada"),
+            ("Por día", dias, categorias_de_dias(dias["fecha_produccion"], paradas), SIN_PARADA,
+             ["fecha_produccion"], "los días sin parada")):
+        st.markdown(f"##### {titulo}")
+        for columna, nombre in (("eficiencia_proceso", "Eficiencia de proceso"), ("eficiencia_eboe", "Eficiencia eBOE")):
+            tabla = comparar_con_paradas(valores, categorias, columna, base, claves)
+            st.markdown(f"**{nombre}**")
+            registro.tabla(tabla_cruce(tabla, nombre_base), f"{nombre} {titulo.lower()} y paradas")
+            if tabla.loc[tabla["categoria"] == base, "n"].iloc[0] < 3:
+                st.warning(f"Hay menos de 3 en {nombre_base}: la comparación no es representativa.")
+    st.caption("Eficiencia de proceso = rendimiento de aceite envasado / aceite en fruta de entrada (por turno: el "
+               "registro de producción del turno; por día: los días con "
+               f"{numero(FRUTA_MINIMA_DIA, 0)} t o más). Turno siguiente: el que sigue al de la parada; día siguiente: "
+               "el posterior a una parada que no tuvo la suya (si casi todos los días tienen parada, quedan pocos).")
+
+
 def pestana_muestreo(registro: Descargas) -> None:
     tolerancia = tolerancia_calibre_planta(planta_elegida())
     incluir = casilla_repetidas("sistema_muestreo_repetidas")
@@ -921,6 +1006,8 @@ def pestana_muestreo(registro: Descargas) -> None:
 PESTANAS = {"Volatilización": pestana_volatilizacion, "Efectos principales": pestana_efectos,
             "Umbral de MTPH": pestana_umbral, "Antes/después": pestana_antes_despues,
             "Emulsión": pestana_emulsion, "Fase pesada": pestana_fase_pesada, "Muestreo": pestana_muestreo}
+if not aplica_planta(planta_elegida())[PARADAS]:
+    PESTANAS["Paradas"] = pestana_paradas
 if mostrar_personas_planta(planta_elegida()) and not en_presentacion():
     PESTANAS[PERSONAS] = pestana_personas
 # Con key y on_change, cada pestaña sabe si está abierta (.open): solo se dibuja la abierta.

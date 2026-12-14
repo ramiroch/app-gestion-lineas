@@ -34,6 +34,7 @@ from core.analisis import con_fuente
 from core.comparaciones import comparar_grupos
 from core.estadistica import media_ponderada_por_turno
 from core.formato import numero, texto_p
+from core.parametros import leer_programa
 from core.programa import numero_programa
 from core.regresion import regresiones_por_grupo
 
@@ -96,16 +97,16 @@ def frutos_en_10kg(tabla: pd.DataFrame) -> pd.Series:
     return (tabla["n_frutos"] * 10 / tabla["peso_fruta_kg"]).where(validos)
 
 
-def con_fuente_pares(pares: pd.DataFrame, fuente: str) -> pd.DataFrame:
+def con_fuente_pares(pares: pd.DataFrame, fuente: str, agrupacion: dict | None = None) -> pd.DataFrame:
     """Los pares con el programa y la MTPH de la fuente elegida (core.analisis.con_fuente) y programa_num al día.
 
     "PLC": programa del PLC (solo N0–N9) y TON calculadas; "Laboratorio": lo anotado en la planilla.
     """
     pares = con_fuente(pares, fuente)
-    return pares.assign(programa_num=pares["programa"].map(numero_programa))
+    return pares.assign(programa_num=pares["programa"].map(lambda p: numero_de_programa(p, agrupacion)))
 
 
-def preparar_pares(pares: pd.DataFrame) -> pd.DataFrame:
+def preparar_pares(pares: pd.DataFrame, agrupacion: dict | None = None) -> pd.DataFrame:
     """Columnas que usa la pestaña, sobre core.analisis.pares_con_emulsion() (de una tabla con dia_proceso).
 
     Agrega frutos_10kg, residual (= aceite_salida, kg/MT), removido (= entrada − salida, kg/MT),
@@ -114,7 +115,7 @@ def preparar_pares(pares: pd.DataFrame) -> pd.DataFrame:
     return pares.assign(
         frutos_10kg=frutos_en_10kg(pares), residual=pares["aceite_salida"],
         removido=pares["aceite_fruta"] - pares["aceite_salida"],
-        programa_num=pares["programa"].map(numero_programa),
+        programa_num=pares["programa"].map(lambda p: numero_de_programa(p, agrupacion)),
         dia_categoria=pares["dia_proceso"].map(_categoria_dia))
 
 
@@ -522,11 +523,47 @@ NOTA_JUSTA = ("Las máquinas son iguales: la parte no explicada apunta a factore
               "velocidades reales de rodillos, cuchillas, punto de muestreo).")
 
 
-def grupo_programa(programa) -> str | None:
-    """N0–N3, N4–N5 o N6–N9 según el número de programa."""
-    if pd.isna(programa):
+def grupo_programa(programa, agrupacion: dict | None = None) -> str | None:
+    """Grupo de un número de programa (numero_de_programa; también un promedio de programas).
+
+    agrupacion: la de la planta (core.parametros.agrupacion_planta). Programas N: se redondea al nivel más cercano (3,5
+    → 4) y se busca su grupo. Programas numéricos (limón: "≤ 9; 9,5–10,5; ≥ 11"): el grupo que lo contiene o, si es un
+    promedio que cae entre dos grupos, el más cercano. None = GRUPOS_PROGRAMA (N0–N3, N4–N5, N6–N9: los de LEDESMA,
+    para las pruebas; sin redondear).
+    """
+    if programa is None or pd.isna(programa):
         return None
-    return next((nombre for nombre, desde, hasta in GRUPOS_PROGRAMA if desde <= programa <= hasta), None)
+    if agrupacion is None:
+        return next((nombre for nombre, desde, hasta in GRUPOS_PROGRAMA if desde <= programa <= hasta), None)
+    grupos = agrupacion["grupos_programa"]
+    if grupos[0]["tipo"] == "N":
+        programa = round(programa)
+    dentro = next((g["etiqueta"] for g in grupos if g["desde"] <= programa <= g["hasta"]), None)
+    if dentro is not None or grupos[0]["tipo"] == "N":
+        return dentro
+    return min(grupos, key=lambda g: min(abs(programa - g["desde"]), abs(programa - g["hasta"])))["etiqueta"]
+
+
+def numero_de_programa(programa, agrupacion: dict | None = None) -> float | None:
+    """Número del programa anotado, del tipo de los grupos de la planta: "N3" → 3 (programas N; un programa numérico de
+    prueba queda vacío, nunca se convierte) o "11,5" → 11,5 (programas numéricos; un N queda vacío). agrupacion None =
+    solo programas N (core.programa.numero_programa)."""
+    if agrupacion is None:
+        return numero_programa(programa)
+    if not isinstance(programa, str) or not programa.strip():
+        return None
+    try:
+        tipo, valor = leer_programa(programa)
+    except ValueError:
+        return None
+    return valor if tipo == agrupacion["grupos_programa"][0]["tipo"] else None
+
+
+def _grupos_de(programas: pd.Series, agrupacion: dict | None) -> pd.Series:
+    """grupo_programa de cada promedio de programas (con agrupacion None, redondeado como siempre)."""
+    if agrupacion is None:
+        return pd.to_numeric(programas, errors="coerce").round().map(grupo_programa)
+    return pd.to_numeric(programas, errors="coerce").map(lambda v: grupo_programa(v, agrupacion))
 
 
 def grupo_mtph(mtph) -> str | None:
@@ -536,7 +573,8 @@ def grupo_mtph(mtph) -> str | None:
     return GRUPOS_MTPH[0] if mtph <= 10 else GRUPOS_MTPH[1] if mtph <= 12 else GRUPOS_MTPH[2]
 
 
-def preparar_celdas(pares: pd.DataFrame, cortes_calibre: list[float], cortes_emulsion: list[float]) -> pd.DataFrame:
+def preparar_celdas(pares: pd.DataFrame, cortes_calibre: list[float], cortes_emulsion: list[float],
+                    agrupacion: dict | None = None) -> pd.DataFrame:
     """Pares con todos los datos de las celdas (calibre, programa, MTPH y emulsión), con sus grupos.
 
     Todas las versiones de la comparación usan estos mismos pares: así lo único que cambia es la corrección.
@@ -544,7 +582,7 @@ def preparar_celdas(pares: pd.DataFrame, cortes_calibre: list[float], cortes_emu
     datos = pares.dropna(subset=["frutos_10kg", "programa_num", "tph", "aceite_emulsion", "residual",
                                  "eficiencia_pct"])
     return datos.assign(quintil=asignar_quintil(datos["frutos_10kg"], cortes_calibre),
-                        grupo_programa=datos["programa_num"].map(grupo_programa),
+                        grupo_programa=datos["programa_num"].map(lambda v: grupo_programa(v, agrupacion)),
                         grupo_mtph=datos["tph"].map(grupo_mtph),
                         cuartil_emulsion=asignar_cuartil(datos["aceite_emulsion"], cortes_emulsion))
 
@@ -960,7 +998,7 @@ NOTA_BALANCE = ("Datos por día de producción, con ruido: el jugo depende tambi
 POR_TONELADAS, POR_PARES = "toneladas", "pares"
 
 
-def turnos_balance(produccion: pd.DataFrame, pares: pd.DataFrame) -> pd.DataFrame:
+def turnos_balance(produccion: pd.DataFrame, pares: pd.DataFrame, agrupacion: dict | None = None) -> pd.DataFrame:
     """Una fila por turno de producción con lo que hace falta para el balance aceite–jugo.
 
     produccion: core.produccion.tabla_produccion() (se suman los procesos del turno). pares: los de la
@@ -990,7 +1028,7 @@ def turnos_balance(produccion: pd.DataFrame, pares: pd.DataFrame) -> pd.DataFram
     fruta = turnos["fruta_t"].where(turnos["fruta_t"] > 0)
     turnos["conc_mt"] = turnos["jugo_kg"] / fruta
     turnos["aceite_mt"] = turnos["aceite_kg"] / fruta
-    turnos["grupo_programa"] = turnos["programa"].round().map(grupo_programa)
+    turnos["grupo_programa"] = _grupos_de(turnos["programa"], agrupacion)
     return turnos[["fecha_produccion", "turno", "temporada", "fruta_t", "aceite_kg", "jugo_kg", "conc_mt", "aceite_mt",
                    "programa", "grupo_programa", "frutos", "eficiencia", "removido_mt", "eboes", "n"]]
 
@@ -1001,7 +1039,7 @@ def _ponderado(sub: pd.DataFrame, columna: str, pesos: str) -> float | None:
     return float(np.average(con_dato[columna], weights=con_dato[pesos])) if len(con_dato) else None
 
 
-def dias_balance(turnos: pd.DataFrame) -> pd.DataFrame:
+def dias_balance(turnos: pd.DataFrame, agrupacion: dict | None = None) -> pd.DataFrame:
     """Una fila por día de producción con lo que hace falta para el balance aceite–jugo (el concentrado se envasa por
     tanda: por turno no es representativo).
 
@@ -1034,7 +1072,7 @@ def dias_balance(turnos: pd.DataFrame) -> pd.DataFrame:
     dias = pd.DataFrame(filas, columns=["fecha_produccion", "temporada", "fruta_t", "aceite_kg", "jugo_kg", "conc_mt",
                                         "aceite_mt", "programa", "frutos", "eficiencia", "removido_mt", "ponderacion",
                                         "n", "turnos"])
-    dias["grupo_programa"] = dias["programa"].round().map(grupo_programa)
+    dias["grupo_programa"] = _grupos_de(dias["programa"], agrupacion)
     return dias
 
 

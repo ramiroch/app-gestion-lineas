@@ -22,6 +22,7 @@ Reglas (CLAUDE.md):
 from datetime import date, datetime
 
 import pandas as pd
+from scipy import stats
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -68,13 +69,21 @@ A_LA_UNIDAD = {("min", "s"): 60}               # rango en minutos, dato en segun
 COLUMNAS_MUESTRAS = ["id", "codigo", "equipo", "tipo", "volumen_descarga_l", "destino", "fecha_hora", "temporada",
                      "proceso_id", "proceso", "fase", "fruta", "analista", "caudal_lh", "aceite_pct", "titulada",
                      "solidos_pct", "solidos_marca", "solidos_texto", "cp_liviana_bar", "cp_liviana_marca",
-                     "cp_pesada_bar", "t_descarga_s", "revisar", "copiada", "fecha_original", "origen"]
+                     "cp_pesada_bar", "t_descarga_s", "revisar", "copiada", "sin_identificar", "fecha_original", "origen"]
 ORDEN_EQUIPOS = ["ESE 230 (1)", "ESE 230 (2)", "ESB 130", "MSD 50", "OSD 60"]   # colores fijos por equipo
 # Muestreo de una primaria que la planilla no identifica (y no se puede asumir): se carga en la primaria principal para
 # los totales de las primarias, pero no entra en las comparaciones entre equipos (como una copiada; etapa 6 de SMNI).
 REVISAR_PRIMARIA_NO_IDENTIFICADA = "primaria no identificada (fuera de las comparaciones entre equipos)"
 NOMBRES_FASE = {"emulsion": "Emulsión", "fase_liviana": "Fase liviana", "fase_pesada": "Fase pesada",
                 "descarga": "Descarga"}
+
+
+def orden_equipos(tabla: pd.DataFrame) -> list[str]:
+    """Nombres de los equipos de la tabla en el orden de su código (LED-CEN-01, LED-CEN-02, LED-CSE-01…): el orden y
+    los colores fijos de los gráficos por equipo de cualquier planta (en LEDESMA, el de ORDEN_EQUIPOS)."""
+    if tabla.empty:
+        return []
+    return list(tabla.drop_duplicates("equipo").sort_values("codigo")["equipo"])
 
 
 # ---------------------------------------------------------------- lectura
@@ -85,7 +94,7 @@ def tabla_muestras(sesion: Session, planta_id: int, desde=None, hasta=None) -> p
     aceite_pct (%): (mL − blanco) × N × factor_aceite_emulsion / g si la muestra se tituló (titulada=True);
     si no, el % anotado (aceite_pct_medido: fase liviana, valor pegado o valor reportado); el factor se pide solo si
     hay alguna muestra titulada. copiada: revisar dice "copiada de la
-    otra primaria". fecha_produccion y turno, con core.turnos (no se guardan). desde y hasta: solo las muestras con
+    otra primaria". sin_identificar: la planilla no dice qué primaria era (REVISAR_PRIMARIA_NO_IDENTIFICADA). fecha_produccion y turno, con core.turnos (no se guardan). desde y hasta: solo las muestras con
     desde ≤ fecha_hora < hasta (None: sin límite).
     """
     planta = sesion.get(Planta, planta_id)
@@ -111,7 +120,9 @@ def tabla_muestras(sesion: Session, planta_id: int, desde=None, hasta=None) -> p
             "titulada": titulada, "solidos_pct": m.solidos_pct, "solidos_marca": m.solidos_marca,
             "solidos_texto": m.solidos_texto, "cp_liviana_bar": m.cp_liviana_bar, "cp_liviana_marca": m.cp_liviana_marca,
             "cp_pesada_bar": m.cp_pesada_bar, "t_descarga_s": m.t_descarga_s, "revisar": m.revisar,
-            "copiada": REVISAR_COPIADA in (m.revisar or ""), "fecha_original": m.fecha_original, "origen": m.origen})
+            "copiada": REVISAR_COPIADA in (m.revisar or ""),
+            "sin_identificar": REVISAR_PRIMARIA_NO_IDENTIFICADA in (m.revisar or ""),
+            "fecha_original": m.fecha_original, "origen": m.origen})
     return con_turno(pd.DataFrame(registros, columns=COLUMNAS_MUESTRAS), planta)
 
 
@@ -184,6 +195,8 @@ def por_muestreo(tabla: pd.DataFrame) -> pd.DataFrame:
     caudal = tabla.loc[tabla["fase"] == "emulsion", clave + ["caudal_lh"]].rename(columns={"caudal_lh": "caudal_emulsion"})
     t = tabla.loc[tabla["fase"] == "descarga", clave + ["t_descarga_s"]]
     copiadas = tabla[tabla["copiada"]]
+    sin_identificar = tabla[tabla["sin_identificar"].fillna(False).astype(bool)] if "sin_identificar" in tabla         else tabla.iloc[0:0]
+    base["sin_identificar"] = _en(base, sin_identificar, clave)
     base["copiada_descarga"] = _en(base, copiadas[copiadas["fase"] == "descarga"], clave)
     base["copiada"] = _en(base, copiadas[copiadas["fase"].isin(["fase_pesada", "descarga"])], clave)
     return base.merge(caudal, on=clave, how="left").merge(t, on=clave, how="left")
@@ -378,8 +391,13 @@ def valores_por_variable(tabla: pd.DataFrame, balance: pd.DataFrame, incluir_cop
 
     Las muestras copiadas quedan afuera salvo incluir_copiadas=True; en el balance, la eficiencia y la fase
     pesada de los muestreos con la pesada o la descarga copiadas, y la pérdida en descarga de los muestreos con la
-    descarga copiada. Las CP con marca van con no_medible=True.
+    descarga copiada. Las CP con marca van con no_medible=True. Las muestras de una primaria no identificada
+    (sin_identificar) nunca entran: la tabla es por equipo (sí entran en los totales de las primarias).
     """
+    if "sin_identificar" in tabla:
+        tabla = tabla[~tabla["sin_identificar"].fillna(False).astype(bool)]
+    if "sin_identificar" in balance:
+        balance = balance[~balance["sin_identificar"].fillna(False).astype(bool)]
     muestras = tabla if incluir_copiadas else tabla[~tabla["copiada"]]
     partes = []
 
@@ -593,3 +611,60 @@ def con_motivo(revisar: pd.DataFrame, elegidos: list[str]) -> pd.DataFrame:
     if not elegidos:
         return revisar
     return revisar[revisar["motivo"].map(lambda texto: any(m in texto.split("; ") for m in elegidos))]
+
+
+# ---------------------------------------------------------------- comparación entre primarias
+
+VARIABLES_PRIMARIAS = ["eficiencia", "aceite_emulsion", "aceite_liviana", "aceite_pesada", "aceite_descarga",
+                       "perdida_descarga", "caudal_emulsion"]
+
+
+def meses_en_comun(valores: pd.DataFrame, equipos: list[str]) -> set:
+    """Meses (período mensual de la fecha y hora) en que todos los equipos tienen algún dato."""
+    meses = [set(valores.loc[valores["equipo"] == e, "fecha_hora"].dt.to_period("M")) for e in equipos]
+    return set.intersection(*meses) if meses else set()
+
+
+def comparar_primarias(valores: pd.DataFrame, orden: list[str], mismos_meses: bool = False) -> pd.DataFrame:
+    """Primarias entre sí por temporada (por ejemplo, GEA 750 contra Alfa Laval 450 en SMNI 2025): eficiencia, aceite
+    en cada fase, pérdida en descarga y caudal de emulsión.
+
+    valores: valores_por_variable() (ya sin copiadas, primarias no identificadas ni CP no medibles). orden: el de los
+    equipos (orden_equipos); la primera primaria es la referencia. Solo temporadas con dos primarias o más. Por variable
+    y primaria: N, mediana, Q1 y Q3; contra la referencia, diferencia de medianas y p de Mann-Whitney (vacío con
+    menos de 3 datos de un lado). mismos_meses=True: solo los meses en que anduvieron (tienen datos) todas las
+    primarias de la temporada, para no comparar fruta o época distintas. Columnas: temporada, variable, nombre,
+    unidad, equipo, n, q1, mediana, q3, diferencia, p, meses (texto de los meses usados).
+    """
+    columnas = ["temporada", "variable", "nombre", "unidad", "equipo", "n", "q1", "mediana", "q3", "diferencia", "p",
+                "meses"]
+    datos = valores[(valores["tipo"] == PRIMARIA) & valores["variable"].isin(VARIABLES_PRIMARIAS)
+                    & ~valores["no_medible"]]
+    filas = []
+    for temporada, de_temporada in datos.groupby("temporada", sort=True):
+        equipos = [e for e in orden if e in set(de_temporada["equipo"])]
+        if len(equipos) < 2:
+            continue
+        texto_meses = "todos"
+        if mismos_meses:
+            comunes = meses_en_comun(de_temporada, equipos)
+            de_temporada = de_temporada[de_temporada["fecha_hora"].dt.to_period("M").isin(comunes)]
+            texto_meses = ", ".join(str(m) for m in sorted(comunes)) or "ninguno"
+        for variable in VARIABLES_PRIMARIAS:
+            nombre, unidad = VARIABLES[variable]
+            de_variable = de_temporada[de_temporada["variable"] == variable]
+            referencia = de_variable.loc[de_variable["equipo"] == equipos[0], "valor"]
+            for equipo in equipos:
+                valores_equipo = de_variable.loc[de_variable["equipo"] == equipo, "valor"]
+                n = len(valores_equipo)
+                mediana = float(valores_equipo.median()) if n else None
+                es_otra = equipo != equipos[0]
+                p = (float(stats.mannwhitneyu(valores_equipo, referencia, alternative="two-sided").pvalue)
+                     if es_otra and n >= 3 and len(referencia) >= 3 else None)
+                q1, _, q3 = cuartiles(valores_equipo) if n else (None, None, None)
+                filas.append({"temporada": temporada, "variable": variable, "nombre": nombre, "unidad": unidad,
+                              "equipo": equipo, "n": n, "q1": q1, "mediana": mediana, "q3": q3,
+                              "diferencia": (mediana - float(referencia.median()))
+                              if es_otra and n and len(referencia) else None,
+                              "p": p, "meses": texto_meses})
+    return pd.DataFrame(filas, columns=columnas)

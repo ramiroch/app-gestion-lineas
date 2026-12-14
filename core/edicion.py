@@ -17,11 +17,13 @@ import pandas as pd
 from sqlalchemy import select
 
 from core.alertas import CERRADA, HISTORICO
+from core.analisis import resultado_analisis
 from core.calculos import aceite_en_emulsion, aceite_en_fruta
 from core.cambios import (COLUMNA_CLAVE, SISTEMA, TABLAS, clave_de, desde_fila, exigir_permiso, fila_completa,
                           nuevo_grupo, registrar)
 from core.carga_scott import (CALIDADES, DIAS_PREVIOS, PROGRAMAS, PUNTOS, RALLADOS, SIN_EVALUAR, cambios_de_alertas,
                               chequeo_inmediato, estado_alertas, evaluar_turno, series_recientes)
+from core.parametros import ParametrosIncompletos, agrupacion_planta, grupo_de_programa
 from core.models import (AlertaDato, AnalisisScott, Cambio, Equipo, LecturaOperacion, Linea, MuestraCentrifuga,
                          Planta, Proceso, PuntoMuestreo, TurnoEvaluado)
 from core.repetidas import marcar_entradas_repetidas
@@ -34,7 +36,7 @@ CAMPOS_EDITABLES = {
     "analisis_scott": {"peso_muestra_g": "g", "vol_ml": "mL", "normalidad": "normalidad",
                        "peso_fruta_kg": "peso de fruta (kg)", "n_frutos": "n.º de frutos", "calidad": "calidad",
                        "rallado": "rallado", "brix": "°Brix", "ph": "pH", "analista": "analista", "fruta": "fruta",
-                       "proceso_id": "proceso"},
+                       "proceso_id": "proceso", "valor_reportado": "resultado reportado"},
     "lectura_operacion": {"programa": "programa", "tph": "MTPH", "caudal_fase_pesada": "caudal de fase pesada (m³/h)",
                           "operador": "operador"},
 }
@@ -72,11 +74,12 @@ def _ronda_objetos(sesion, planta: Planta, fecha_hora: datetime) -> list[tuple]:
 
 
 def _resultado(planta: Planta, analisis: AnalisisScott, lugar: str):
-    """Aceite en fruta (kg/MT) o en emulsión (%) desde los datos crudos; None si no se puede calcular."""
+    """Aceite en fruta (kg/MT) o en emulsión (%) desde los datos crudos, o el valor reportado por la planta si no hay
+    titulación (core.analisis.resultado_analisis); None si no se puede calcular."""
     funcion = aceite_en_emulsion if lugar == "emulsion" else aceite_en_fruta
     try:
-        return funcion(planta, analisis.vol_ml, analisis.blanco_ml, analisis.normalidad, analisis.peso_muestra_g)
-    except ValueError:
+        return resultado_analisis(planta, analisis, funcion)
+    except (ValueError, TypeError):
         return None
 
 
@@ -163,7 +166,7 @@ def lista_rondas(sesion, planta: Planta, desde=None, hasta=None, eboes=None, tur
             continue
         entrada, salida = fila.get("aceite_entrada"), fila.get("aceite_salida")
         filas.append(fila | {"fecha_produccion": dia, "turno": turno,
-                             "analista": ", ".join(sorted(fila["analistas"])),
+                             "analista": ", ".join(sorted(a for a in fila["analistas"] if a)),
                              "eficiencia": 100 * (1 - salida / entrada) if entrada and salida is not None else None,
                              "revisar": "; ".join(sorted(set(fila["revisar"]))), "alertas": len(fila["alertas"])})
     tabla = pd.DataFrame(filas).reindex(columns=columnas)
@@ -172,17 +175,35 @@ def lista_rondas(sesion, planta: Planta, desde=None, hasta=None, eboes=None, tur
 
 # ---------------------------------------------------------------- validación de valores
 
+def programa_valido(planta: Planta, programa: str) -> bool:
+    """¿Se acepta el programa al corregir una lectura? Los de PROGRAMAS (N0–N9 y los numéricos de prueba) o, en una
+    planta de programas numéricos (grupos_programa, como los de limón), cualquiera que caiga en uno de sus grupos."""
+    if programa in PROGRAMAS:
+        return True
+    try:
+        grupos = agrupacion_planta(planta)["grupos_programa"]
+    except ParametrosIncompletos:
+        return False
+    return grupos[0]["tipo"] != "N" and grupo_de_programa(programa, grupos) is not None
+
+
 def validar_valores(sesion, planta: Planta, tabla: str, valores: dict) -> list[str]:
     """Errores de los valores de un dato (todos sus campos, ya con los cambios)."""
     errores = []
     if tabla == "analisis_scott":
         g, ml, n = valores.get("peso_muestra_g"), valores.get("vol_ml"), valores.get("normalidad")
-        if _vacio(g) or g <= 0:
-            errores.append(f"Los g tienen que ser mayores que 0 (dice {g}).")
-        if _vacio(n) or n <= 0:
-            errores.append(f"La normalidad tiene que ser mayor que 0 (dice {n}).")
-        if _vacio(ml) or ml < (valores.get("blanco_ml") or 0):
-            errores.append(f"Los mL ({ml}) no pueden faltar ni ser menores que el blanco ({valores.get('blanco_ml')}).")
+        reportado = all(_vacio(v) for v in (g, ml, n)) and not _vacio(valores.get("valor_reportado"))
+        if reportado:                       # el resultado de la planta, sin titulación (models.VALOR_REPORTADO)
+            if valores["valor_reportado"] < 0:
+                errores.append(f"El resultado reportado no puede ser negativo (dice {valores['valor_reportado']}).")
+        else:
+            if _vacio(g) or g <= 0:
+                errores.append(f"Los g tienen que ser mayores que 0 (dice {g}).")
+            if _vacio(n) or n <= 0:
+                errores.append(f"La normalidad tiene que ser mayor que 0 (dice {n}).")
+            if _vacio(ml) or ml < (valores.get("blanco_ml") or 0):
+                errores.append(f"Los mL ({ml}) no pueden faltar ni ser menores que el blanco "
+                               f"({valores.get('blanco_ml')}).")
         if not _vacio(valores.get("ph")) and not 0 <= valores["ph"] <= 14:
             errores.append(f"El pH tiene que estar entre 0 y 14 (dice {valores['ph']}).")
         for campo in ("brix", "peso_fruta_kg", "n_frutos"):
@@ -192,13 +213,13 @@ def validar_valores(sesion, planta: Planta, tabla: str, valores: dict) -> list[s
             errores.append(f"Calidad no válida: usá {', '.join(CALIDADES)}.")
         if not _vacio(valores.get("rallado")) and valores["rallado"] not in RALLADOS:
             errores.append(f"Rallado no válido: usá {', '.join(RALLADOS)}.")
-        if not (valores.get("analista") or "").strip():
+        if not reportado and not (valores.get("analista") or "").strip():
             errores.append("Falta el analista.")
         proceso = sesion.get(Proceso, valores.get("proceso_id")) if valores.get("proceso_id") else None
         if proceso is None or proceso.planta_id != planta.id:
             errores.append("El proceso no es de esta planta.")
     else:
-        if not _vacio(valores.get("programa")) and valores["programa"] not in PROGRAMAS:
+        if not _vacio(valores.get("programa")) and not programa_valido(planta, valores["programa"]):
             errores.append(f"Programa no válido: {valores['programa']}.")
         for campo in ("tph", "caudal_fase_pesada"):
             if not _vacio(valores.get(campo)) and valores[campo] < 0:

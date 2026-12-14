@@ -8,6 +8,7 @@ import pytest
 from openpyxl import Workbook
 from sqlalchemy import select
 
+from core.analisis_centrifugas import REVISAR_PRIMARIA_NO_IDENTIFICADA
 from core.importar_ledesma import Reporte
 from core.importar_smni import (armar_pares, importar_smni, leer_fecha, leer_hora, resolver_momentos,
                                 texto_programa, unir_motivos)
@@ -244,10 +245,15 @@ def test_importar_centrifugas(sesion, planta, tmp_path):  # noqa: F811
                   *_bloque(d, time(10, 0), None, 0.9, 85, 0.05, 0.2),             # sin equipo: el del bloque anterior
                   *_bloque(d, time(10, 0), None, 0.9, 85, 0.05, 0.2),             # copiado
                   *_bloque(d, time(12, 0), "Alfalaval 449", 0.7, 80, 0.04, 0.3),  # error de tipeo: Alfa Laval 450
-                  *_bloque(d, time(14, 0), "GEA 750", None, None, None, None)]    # prellenado vacío
+                  *_bloque(d, time(14, 0), "GEA 750", None, None, None, None),    # prellenado vacío
+                  # junio: las dos primarias; un bloque sin equipo y sin uno anterior ese día → GEA 750, marcado
+                  *_bloque(datetime(2026, 6, 10), time(8, 0), "GEA 750", 0.8, 82, 0.03, 0.2),
+                  *_bloque(datetime(2026, 6, 11), time(8, 0), "Alfa Laval 450", 0.8, 82, 0.03, 0.2),
+                  *_bloque(datetime(2026, 6, 12), time(9, 0), None, 0.8, 82, 0.03, 0.2,
+                           pulidora={"Discharge": 2.0, "t": 30})]
     ruta = _planilla_centrifugas(tmp_path / "smni.xlsx", [], filas_2026)
     resumen, reporte, cuentas = importar_smni(sesion, ruta, planta=planta.nombre)
-    assert cuentas["Oil Centrifuge 2026"] == {"bloques": 4, "rechazados": 1}
+    assert cuentas["Oil Centrifuge 2026"] == {"bloques": 7, "rechazados": 1}
     muestras = sesion.scalars(select(MuestraCentrifuga)).all()
     por = {(m.equipo.codigo, m.fecha_hora.hour, m.fase): m for m in muestras}
     assert por[("SMN-CEN-01", 8, "emulsion")].caudal_lh == 12000 and por[("SMN-CEN-01", 8, "emulsion")].aceite_pct_medido == 0.8
@@ -255,6 +261,9 @@ def test_importar_centrifugas(sesion, planta, tmp_path):  # noqa: F811
     assert por[("SMN-CEN-01", 8, "descarga")].t_descarga_s == 480 and por[("SMN-CEN-01", 8, "fase_pesada")].cp_pesada_bar == 6
     assert "bloque anterior del día" in por[("SMN-CEN-01", 10, "emulsion")].revisar
     assert "tomado como Alfa Laval 450" in por[("SMN-CEN-02", 12, "emulsion")].revisar
+    junio = {(m.equipo.codigo, m.fase): m for m in muestras if m.fecha_hora.day == 12}
+    assert REVISAR_PRIMARIA_NO_IDENTIFICADA in junio[("SMN-CEN-01", "emulsion")].revisar
+    assert REVISAR_PRIMARIA_NO_IDENTIFICADA not in (junio[("SMN-PUL-01", "descarga")].revisar or "")   # la pulidora sí se sabe
     assert por[("SMN-PUL-01", 8, "descarga")].t_descarga_s == 1200 and por[("SMN-PUL-01", 8, "fase_liviana")].aceite_pct_medido == 99
     assert por[("SMN-CEN-01", 8, "emulsion")].analista is None and por[("SMN-CEN-01", 8, "emulsion")].operador == "Abongile"
     assert any("Bloque copiado" in f[3] for f in reporte.filas)

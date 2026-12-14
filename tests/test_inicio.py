@@ -448,6 +448,11 @@ def test_periodo_por_defecto_y_temporadas(sesion, planta):  # noqa: F811
     assert periodo_por_defecto(sesion, planta, hoy) == (date(2026, 6, 26), date(2026, 7, 2))   # la última semana
     assert temporadas_con_datos(sesion, planta) == {2025: (date(2025, 9, 10), date(2025, 9, 19)),
                                                     2026: (date(2026, 6, 28), date(2026, 7, 2))}
+    verano = Proceso(numero=0, temporada=2026, planta=planta, etiqueta="verano 2026", en_comparaciones=False)
+    sesion.add(verano)
+    sesion.flush()
+    _muestra(sesion, "N-CEN-01", datetime(2026, 1, 20, 8, 0), "descarga", ml=10.0, proceso_id=verano.id)
+    assert temporadas_con_datos(sesion, planta)[2026] == (date(2026, 6, 28), date(2026, 7, 2))   # sin el verano
 
 
 def test_pendientes_fuera_de_temporada(sesion, planta):  # noqa: F811

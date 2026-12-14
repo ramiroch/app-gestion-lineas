@@ -247,3 +247,53 @@ def test_contexto_ve_lo_ya_cargado(sesion):
     guardar_ronda(sesion, planta, datos, "Ramiro", ahora=datetime(2026, 7, 1, 6, 20))
     contexto = contexto_validacion(sesion, planta, datos, datetime(2026, 7, 1, 6, 30))
     assert (1, "entrada") in contexto["cargados"] and contexto["operacion_cargada"] == {1, 2, 3}
+
+
+# ---------------------------------------------------------------- laboratorio que manda el resultado (SMNI)
+
+def ronda_reportada(sesion, fecha_hora):
+    """Ronda con valor reportado de los eBOE 1 y 2: entrada 5,4 y 5,4 (repetida), salida 0,6, emulsión 0,9 %."""
+    eboes = {numero: {"entrada": {"valor": 5.4, "peso_fruta_kg": 10.0, "n_frutos": 62},
+                      "salida": {"valor": 0.6, "peso_fruta_kg": 10.0, "n_frutos": 64},
+                      "emulsion": {"valor": 0.9, "ph": 4.1},
+                      "operacion": {"programa": "N3", "tph": 14.0, "operador": "Sipho"}} for numero in (1, 2)}
+    return {"fecha_hora": fecha_hora, "proceso_id": sesion.scalars(select(Proceso)).one().id, "analista": "",
+            "fruta": None, "normalidad": {}, "eboes": eboes, "reportado": True}
+
+
+def test_ronda_con_valor_reportado(sesion):
+    datos = ronda_reportada(sesion, datetime(2026, 7, 1, 8))
+    resultados = calcular_ronda(_planta(sesion), datos)
+    assert resultados[1]["aceite_entrada"] == 5.4 and resultados[1]["eficiencia"] == pytest.approx(100 * (1 - 0.6 / 5.4))
+    assert resultados[1]["aceite_emulsion"] == 0.9
+    errores, avisos = _validar(sesion, datos)
+    assert errores == []                                                   # sin analista, normalidad ni g/mL
+    assert any("mismo resultado" in a for a in avisos)
+    datos["eboes"][1]["salida"]["valor"] = -1
+    assert any("negativo" in e for e in _validar(sesion, datos)[0])
+    datos["eboes"][1]["salida"] = {"peso_fruta_kg": 10.0}
+    assert any("falta el resultado" in e for e in _validar(sesion, datos)[0])
+
+
+def test_guardar_ronda_reportada_sin_crudos(sesion):
+    guardar_ronda(sesion, _planta(sesion), ronda_reportada(sesion, datetime(2026, 7, 1, 8)), "Ana",
+                  ahora=datetime(2026, 7, 1, 8))
+    analisis = sesion.scalars(select(AnalisisScott)).all()
+    assert len(analisis) == 6 and all(a.es_reportado and a.vol_ml is None and a.analista is None for a in analisis)
+    salidas = [a for a in analisis if a.punto_muestreo.tipo == "fruta salida"]
+    assert {a.valor_reportado for a in salidas} == {0.6} and all(a.n_frutos == 64 for a in salidas)
+    assert {l.operador for l in sesion.scalars(select(LecturaOperacion))} == {"Sipho"}
+
+
+def test_programas_y_modo_de_la_planta(sesion):
+    from core.carga_scott import PROGRAMAS, laboratorio_reporta, programas_de_planta
+    planta = _planta(sesion)
+    assert programas_de_planta(sesion, planta) == PROGRAMAS                # sin grupos: los de siempre
+    assert not laboratorio_reporta(sesion, planta.id)
+    guardar_ronda(sesion, planta, ronda_reportada(sesion, datetime(2026, 7, 1, 8)), "Ana", ahora=datetime(2026, 7, 1, 8))
+    assert laboratorio_reporta(sesion, planta.id)
+    for lectura, programa in zip(sesion.scalars(select(LecturaOperacion)), ("11,5", "9")):
+        lectura.programa = programa
+    planta.grupos_programa, planta.cortes_mtph = "≤ 9; 9,5–10,5; ≥ 11", "11, 13, 15"
+    sesion.commit()
+    assert programas_de_planta(sesion, planta) == ("9", "11,5")            # los numéricos anotados, por su valor

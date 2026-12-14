@@ -9,6 +9,9 @@ No hay una entrada única: cada eBOE tiene la suya. Normalidad: una por tipo de 
 blanco es el de la planta (blanco_ml). Formato de la ronda (diccionario):
     {"fecha_hora", "proceso_id", "analista", "fruta", "normalidad": {"entrada", "salida", "emulsion"},
      "eboes": {n.º: {"entrada": {...}, "salida": {...}, "emulsion": {...}, "operacion": {...}}}}
+Ronda con valor reportado ("reportado": True; plantas cuyo laboratorio manda el resultado, como SMNI): cada punto
+lleva "valor" (kg/MT en fruta, % en emulsión) en lugar de g y mL; no hay normalidad ni blanco y el analista es
+opcional (models.VALOR_REPORTADO). La operación puede llevar el operador del eBOE.
 
 - hora_siguiente(), valores_por_defecto(): lo que se propone al abrir el formulario.
 - calcular_ronda(): resultados en vivo; semaforo(): cada resultado contra RangoReferencia (lado_capacidad).
@@ -32,13 +35,13 @@ from sqlalchemy.orm import Session
 
 from core.alertas import (ORIGEN_NELSON, POR_TURNO, guardar_evaluados, evaluar_nuevos, leer_reglas,
                           violaciones_por_turno)
-from core.analisis import tabla_analisis, tabla_emulsion
+from core.analisis import resultado_analisis, tabla_analisis, tabla_emulsion
 from core.calculos import aceite_en_emulsion, aceite_en_fruta
 from core.limites import TIPO_EBOE, VARIABLES_BOE, VARIABLES_CONTROL, limites_vigentes, series_boe, subgrupos_por_turno
 from core.models import (Alerta, AnalisisScott, Equipo, LecturaOperacion, Linea, Planta, Proceso, PuntoMuestreo,
                          RangoReferencia, TurnoEvaluado)
 from core.operacion import especie
-from core.parametros import validar_parametros
+from core.parametros import ParametrosIncompletos, agrupacion_planta, leer_programa, validar_parametros
 from core.repetidas import entradas_repetidas, marcar_entradas_repetidas
 from core.turnos import fecha_produccion, fin_de_turno, turno_de
 
@@ -143,7 +146,38 @@ def valores_por_defecto(sesion: Session, planta: Planta, ahora: datetime) -> dic
             resultado["analista"] = ultima[0][0].analista
             resultado["en_marcha"] = sorted({numero for _, numero, _ in ultima})
     resultado["normalidad"] = normalidades_previas(sesion, planta.id)
+    resultado["reportado"] = laboratorio_reporta(sesion, planta.id)
+    resultado["programas"] = programas_de_planta(sesion, planta)
     return resultado
+
+
+def laboratorio_reporta(sesion: Session, planta_id: int) -> bool:
+    """True si el laboratorio de la planta manda el resultado (hay análisis con valor reportado y ninguno titulado):
+    el formulario pide el resultado en lugar de g y mL."""
+    analisis = [a for a, _, _ in _analisis_planta(sesion, planta_id)]
+    return any(a.es_reportado for a in analisis) and not any(a.vol_ml is not None for a in analisis)
+
+
+def programas_de_planta(sesion: Session, planta: Planta) -> tuple:
+    """Programas que ofrece el formulario: N0–N9 y los numéricos de prueba (PROGRAMAS) en una planta de programas N
+    o sin grupos; en una de programas numéricos (grupos_programa, como los de limón), los anotados en su historial,
+    por su valor."""
+    try:
+        tipo = agrupacion_planta(planta)["grupos_programa"][0]["tipo"]
+    except ParametrosIncompletos:
+        return PROGRAMAS
+    if tipo == "N":
+        return PROGRAMAS
+    anotados = set(sesion.scalars(select(LecturaOperacion.programa).distinct().join(LecturaOperacion.equipo)
+                                  .join(Equipo.linea).where(Linea.planta_id == planta.id,
+                                                            LecturaOperacion.programa.is_not(None))))
+
+    def valor(programa):
+        try:
+            return leer_programa(programa)
+        except ValueError:
+            return ("", float("inf"))
+    return tuple(sorted((p for p in anotados if valor(p)[0] == tipo), key=lambda p: valor(p)[1]))
 
 
 def normalidades_previas(sesion: Session, planta_id: int) -> dict:
@@ -178,7 +212,9 @@ def calcular_ronda(planta: Planta, ronda: dict) -> dict:
                                       ("salida", "aceite_salida", aceite_en_fruta),
                                       ("emulsion", "aceite_emulsion", aceite_en_emulsion)):
             punto = datos.get(lugar, {})
-            if _hay(punto.get("g")) and _hay(punto.get("ml")):
+            if _hay(punto.get("valor")):                    # valor reportado por la planta
+                r[clave] = float(punto["valor"])
+            elif _hay(punto.get("g")) and _hay(punto.get("ml")):
                 try:
                     r[clave] = funcion(planta, punto["ml"], blanco, normalidad.get(lugar), punto["g"])
                 except ValueError:
@@ -235,8 +271,8 @@ def percentiles_historicos(sesion: Session, planta_id: int, minimo: int = N_MINI
     for a, numero, lugar in _analisis_planta(sesion, planta_id):
         funcion = aceite_en_emulsion if lugar == "emulsion" else aceite_en_fruta
         try:
-            aceite = funcion(planta, a.vol_ml, a.blanco_ml, a.normalidad, a.peso_muestra_g)
-        except ValueError:
+            aceite = resultado_analisis(planta, a, funcion)
+        except (ValueError, TypeError):
             aceite = None
         filas.append({"eboe": numero, "lugar": lugar, "g": a.peso_muestra_g, "ml": a.vol_ml,
                       "peso_fruta_kg": a.peso_fruta_kg, "n_frutos": a.n_frutos, "brix": a.brix, "ph": a.ph,
@@ -286,11 +322,13 @@ def validar_ronda(planta: Planta, ronda: dict, contexto: dict) -> tuple[list[str
         errores.append("Falta la fecha y hora de la ronda.")
     if not ronda.get("proceso_id"):
         errores.append("Falta el proceso.")
-    if not (ronda.get("analista") or "").strip():
+    if not ronda.get("reportado") and not (ronda.get("analista") or "").strip():
         errores.append("Falta el analista.")
     eboes = ronda.get("eboes", {})
     if not eboes:
         errores.append("No hay ningún eBOE en marcha.")
+    if ronda.get("reportado"):
+        return _validar_reportada(planta, ronda, contexto, errores, avisos)
     normalidad = ronda.get("normalidad", {})
     usados = set()
     for numero, datos in eboes.items():
@@ -349,6 +387,51 @@ def validar_ronda(planta: Planta, ronda: dict, contexto: dict) -> tuple[list[str
     return errores, avisos
 
 
+def _validar_reportada(planta: Planta, ronda: dict, contexto: dict, errores: list, avisos: list) -> tuple:
+    """validar_ronda() de una ronda con valor reportado: valor ≥ 0 (aceite en fruta en kg/MT, emulsión en %), pH
+    0–14, punto u operación ya cargados (errores); sin datos, la misma entrada en varios eBOE, salida ≥ entrada,
+    valor poco habitual y ronda en el futuro (avisos)."""
+    eboes = ronda.get("eboes", {})
+    for numero, datos in eboes.items():
+        for lugar in PUNTOS:
+            punto = datos.get(lugar, {})
+            nombre = f"eBOE {numero}, {NOMBRES_LUGAR[lugar]}"
+            if not _hay(punto.get("valor")):
+                if any(_hay(v) for v in punto.values()):
+                    errores.append(f"{nombre}: falta el resultado del laboratorio.")
+                else:
+                    avisos.append(f"{nombre}: sin datos.")
+                continue
+            if punto["valor"] < 0:
+                errores.append(f"{nombre}: el resultado no puede ser negativo (dice {punto['valor']}).")
+            if (numero, lugar) in contexto.get("cargados", set()):
+                errores.append(f"{nombre}: ya hay un análisis cargado a esa hora (para corregirlo, usá la edición).")
+            ph = punto.get("ph")
+            if lugar == "emulsion" and _hay(ph) and not 0 <= ph <= 14:
+                errores.append(f"{nombre}: el pH tiene que estar entre 0 y 14 (dice {ph}).")
+        operacion = datos.get("operacion", {})
+        if any(_hay(v) for v in operacion.values()) and numero in contexto.get("operacion_cargada", set()):
+            errores.append(f"eBOE {numero}: ya hay una lectura de operación cargada a esa hora.")
+    entradas = {numero: d.get("entrada", {}).get("valor") for numero, d in eboes.items()}
+    por_valor = {}
+    for numero, valor in entradas.items():
+        if _hay(valor):
+            por_valor.setdefault(valor, []).append(numero)
+    for numeros in por_valor.values():
+        if len(numeros) > 1:
+            avisos.append(f"La entrada de los eBOE {_lista(sorted(numeros))} tiene el mismo resultado: ¿copiaste la "
+                          "entrada?")
+    for numero, r in calcular_ronda(planta, ronda).items():
+        if r["eficiencia"] is not None and r["eficiencia"] <= 0:
+            avisos.append(f"eBOE {numero}: la salida tiene tanto o más aceite que la entrada (eficiencia "
+                          f"{r['eficiencia']:.1f} %).")
+        avisos += _poco_habituales(numero, eboes[numero], r, contexto.get("percentiles", {}))
+    ahora = contexto.get("ahora")
+    if ahora and ronda.get("fecha_hora") and ronda["fecha_hora"] > ahora + timedelta(minutes=MINUTOS_FUTURO):
+        avisos.append(f"La ronda es en el futuro ({ronda['fecha_hora']:%d/%m/%Y %H:%M}).")
+    return errores, avisos
+
+
 def _poco_habituales(numero: int, datos: dict, resultados: dict, percentiles: dict) -> list[str]:
     """Avisos de valores fuera del percentil 0,5–99,5 del histórico de cada punto."""
     avisos = []
@@ -385,7 +468,8 @@ def guardar_ronda(sesion: Session, planta: Planta, ronda: dict, cargado_por: str
     errores, _ = validar_ronda(planta, ronda, contexto_validacion(sesion, planta, ronda, ahora))
     if errores:
         raise ValueError("No se puede guardar la ronda: " + " ".join(errores))
-    blanco = validar_parametros(planta, ["blanco_ml"])["blanco_ml"]
+    reportada = bool(ronda.get("reportado"))
+    blanco = None if reportada else validar_parametros(planta, ["blanco_ml"])["blanco_ml"]
     puntos = {(p.equipo.numero, lugar): p for lugar, tipo in PUNTOS.items() for p in sesion.scalars(
         select(PuntoMuestreo).join(PuntoMuestreo.equipo).join(Equipo.linea).where(
             Linea.planta_id == planta.id, Equipo.tipo == TIPO_EBOE, PuntoMuestreo.tipo == tipo))}
@@ -395,18 +479,23 @@ def guardar_ronda(sesion: Session, planta: Planta, ronda: dict, cargado_por: str
     for numero, datos in ronda["eboes"].items():
         for lugar in PUNTOS:
             punto = datos.get(lugar, {})
-            if not (_hay(punto.get("g")) and _hay(punto.get("ml"))):
+            if not (_hay(punto.get("valor")) if reportada else _hay(punto.get("g")) and _hay(punto.get("ml"))):
                 continue
             if (numero, lugar) not in puntos:
                 raise ValueError(f"El eBOE {numero} no tiene punto de muestreo de {NOMBRES_LUGAR[lugar]}.")
             extra = {k: punto.get(k) for k in {"entrada": ("peso_fruta_kg", "n_frutos", "calidad"),
-                                               "salida": ("rallado",), "emulsion": ("brix", "ph")}[lugar]
+                                               "salida": ("rallado", "peso_fruta_kg", "n_frutos"),
+                                               "emulsion": ("brix", "ph")}[lugar]
                      if _hay(punto.get(k))}
+            if reportada:                    # el resultado de la planta: sin crudos (models.VALOR_REPORTADO)
+                crudos = {"valor_reportado": float(punto["valor"])}
+            else:
+                crudos = {"peso_muestra_g": punto["g"], "vol_ml": punto["ml"], "blanco_ml": blanco,
+                          "normalidad": ronda["normalidad"][lugar]}
             nuevos.append(AnalisisScott(
                 punto_muestreo=puntos[(numero, lugar)], proceso_id=ronda["proceso_id"], fecha_hora=ronda["fecha_hora"],
-                analista=ronda["analista"].strip(), fruta=ronda.get("fruta"), peso_muestra_g=punto["g"],
-                vol_ml=punto["ml"], blanco_ml=blanco, normalidad=ronda["normalidad"][lugar], cargado_por=cargado_por,
-                cargado_en=ahora, **extra))
+                analista=(ronda.get("analista") or "").strip() or None, fruta=ronda.get("fruta"),
+                cargado_por=cargado_por, cargado_en=ahora, **crudos, **extra))
         operacion = {k: v for k, v in datos.get("operacion", {}).items() if _hay(v)}
         if operacion:
             lecturas.append(LecturaOperacion(equipo=equipos[numero], fecha_hora=ronda["fecha_hora"],

@@ -17,7 +17,7 @@ from core.estadistica import ancho_de_clase, cuartiles, curva_normal, es_outlier
 from core.formato import numero, texto_p
 from core.laboratorio import DIAS_MISMA_NORMALIDAD, texto_p_ad
 from core.limites import SIN_LIMITE_INFERIOR
-from core.programa import numero_programa
+from core.programa import etiqueta_de_programa, valor_de_programa
 from core.regresion import recta
 
 LUGARES = ("Entrada", "Salida")
@@ -260,7 +260,17 @@ def dispersion_por_eboe(datos: pd.DataFrame, x: str, y: str, regresiones: pd.Dat
     return figura
 
 
-def burbujas(combos: pd.DataFrame) -> tuple[go.Figure, list[list[tuple]]]:
+def _azul_de_programa(valor, escala: list, tipo: str) -> str:
+    """Azul de un programa: N0 claro → N9 oscuro; numéricos, de claro a oscuro según su lugar en la escala."""
+    if valor is None or pd.isna(valor):
+        return GRIS
+    if tipo == "N":
+        return AZULES[int(valor)]
+    posicion = escala.index(float(valor)) / max(len(escala) - 1, 1)
+    return AZULES[round(posicion * (len(AZULES) - 1))]
+
+
+def burbujas(combos: pd.DataFrame, tipo: str = "N") -> tuple[go.Figure, list[list[tuple]]]:
     """Burbujas de eficiencia media vs MTPH, un panel por eBOE (mismo eje Y), color por programa
     (azul claro N0 → oscuro N9) y tamaño por N de pares.
 
@@ -269,7 +279,9 @@ def burbujas(combos: pd.DataFrame) -> tuple[go.Figure, list[list[tuple]]]:
     burbuja, para saber qué combinación eligió el usuario al hacer clic.
     """
     eboes = sorted(combos["eboe"].unique())
-    programas = sorted(combos["programa"].unique(), key=lambda p: (numero_programa(p) is None, numero_programa(p), p))
+    valor = {p: valor_de_programa(p, tipo) for p in combos["programa"].unique()}
+    programas = sorted(valor, key=lambda p: (valor[p] is None, valor[p] or 0, p))
+    escala_programas = sorted({float(v) for v in valor.values() if v is not None})
     figura = make_subplots(rows=1, cols=max(len(eboes), 1), shared_yaxes=True, horizontal_spacing=0.03,
                            subplot_titles=[f"eBOE {e}" for e in eboes])
     escala = 2 * combos["n"].max() / 40 ** 2 if len(combos) else 1      # burbuja más grande ≈ 40 px
@@ -279,14 +291,13 @@ def burbujas(combos: pd.DataFrame) -> tuple[go.Figure, list[list[tuple]]]:
             sub = combos[(combos["eboe"] == eboe) & (combos["programa"] == programa)]
             if sub.empty:
                 continue
-            num = numero_programa(programa)
             avisos = ["" if r else "<br><b>⚠ N < 3: poco representativa</b>" for r in sub["representativa"]]
             ics = ["—" if pd.isna(a) else f"{numero(a, 1)} a {numero(b, 1)} %" for a, b in zip(sub["ic_inf"], sub["ic_sup"])]
             figura.add_scatter(
                 row=1, col=columna, x=sub["mtph"], y=sub["media"], mode="markers", name=programa,
                 legendgroup=programa, showlegend=programa not in en_leyenda,
                 marker=dict(size=sub["n"], sizemode="area", sizeref=escala, sizemin=4,
-                            color=AZULES[num] if num is not None else GRIS,
+                            color=_azul_de_programa(valor[programa], escala_programas, tipo),
                             opacity=[0.85 if r else 0.2 for r in sub["representativa"]],
                             line=dict(color="white", width=1)),
                 # customdata[4:7] = (eboe, programa, mtph): identifica la burbuja al hacer clic.
@@ -325,48 +336,57 @@ def combinaciones_de_puntos(puntos: list[dict], claves: list[list[tuple]]) -> li
     return sorted(elegidas)
 
 
-def superficie(mtph: list, programas: list, eficiencia, n, eboe) -> go.Figure:
-    """Superficie 3D de eficiencia media según programa (0 a 9) y MTPH; las celdas sin N ≥ 3 quedan vacías."""
+def superficie(mtph: list, programas: list, eficiencia, n, eboe, tipo: str = "N") -> go.Figure:
+    """Superficie 3D de eficiencia media según programa (0 a 9, o los numéricos de la planta) y MTPH; las celdas sin
+    N ≥ 3 quedan vacías."""
+    prefijo = "N" if tipo == "N" else "Programa "
     figura = go.Figure(go.Surface(
         x=programas, y=mtph, z=eficiencia, customdata=n, colorscale=ESCALA_AZUL,
         colorbar=dict(title=dict(text="%"), thickness=12),
-        hovertemplate="<b>N%{x} a %{y} MTPH</b><br>Eficiencia %{z:.1f} %<br>N %{customdata} pares<extra></extra>"))
+        hovertemplate=f"<b>{prefijo}%{{x}} a %{{y}} MTPH</b><br>Eficiencia %{{z:.1f}} %<br>N %{{customdata}} pares"
+                      "<extra></extra>"))
     figura.update_layout(title=dict(text=f"Superficie · eBOE {eboe}", font_size=14), scene=dict(
-        xaxis=dict(title="Programa", tickvals=programas, ticktext=[f"N{p}" for p in programas]),
+        xaxis=dict(title="Programa", tickvals=programas, ticktext=[etiqueta_de_programa(p, tipo) for p in programas]),
         yaxis=dict(title="MTPH"), zaxis=dict(title="Eficiencia (%)"),
         aspectratio=dict(x=1.2, y=1.0, z=0.8),
         camera=dict(eye=dict(x=1.2, y=-1.6, z=1.4), center=dict(x=0, y=0, z=-0.15))), margin=dict(l=0, r=0, t=40, b=0))
     return estilo(figura)
 
 
-def contorno(mtph: list, programas: list, eficiencia, n, eboe) -> go.Figure:
+def contorno(mtph: list, programas: list, eficiencia, n, eboe, tipo: str = "N") -> go.Figure:
     """Contorno de eficiencia media según programa y MTPH. Los puntos marcan las celdas con datos
     (N ≥ 3): el contorno interpola entre ellas."""
+    prefijo = "N" if tipo == "N" else "Programa "
     figura = go.Figure(go.Contour(
         x=programas, y=mtph, z=eficiencia, customdata=n, colorscale=ESCALA_AZUL, connectgaps=False,
         contours=dict(showlabels=True, labelfont=dict(size=10, color="white")),
         colorbar=dict(title=dict(text="%"), thickness=12),
-        hovertemplate="<b>N%{x} a %{y} MTPH</b><br>Eficiencia %{z:.1f} %<extra></extra>"))
+        hovertemplate=f"<b>{prefijo}%{{x}} a %{{y}} MTPH</b><br>Eficiencia %{{z:.1f}} %<extra></extra>"))
     filas, columnas = np.where(~np.isnan(np.asarray(eficiencia, dtype=float)))
     figura.add_scatter(
         x=[programas[j] for j in columnas], y=[mtph[i] for i in filas], mode="markers", showlegend=False,
         marker=dict(size=6, color=COLOR_DATOS, line=dict(color="white", width=1)),
         customdata=[[numero(eficiencia[i][j], 1), int(n[i][j])] for i, j in zip(filas, columnas)],
-        hovertemplate="<b>N%{x} a %{y} MTPH</b><br>Eficiencia %{customdata[0]} %<br>N %{customdata[1]} pares"
-                      "<extra></extra>")
+        hovertemplate=f"<b>{prefijo}%{{x}} a %{{y}} MTPH</b><br>Eficiencia %{{customdata[0]}} %<br>"
+                      "N %{customdata[1]} pares<extra></extra>")
     figura.update_layout(title=dict(text=f"Contorno · eBOE {eboe}", font_size=14),
-                         xaxis=dict(title="Programa", tickvals=programas, ticktext=[f"N{p}" for p in programas]),
+                         xaxis=dict(title="Programa", tickvals=programas,
+                                    ticktext=[etiqueta_de_programa(p, tipo) for p in programas]),
                          yaxis=dict(title="MTPH"))
     return estilo(figura)
 
 
-def barras_uso(uso: pd.DataFrame) -> go.Figure:
+def barras_uso(uso: pd.DataFrame, tipo: str = "N") -> go.Figure:
     """% de pares en cada programa (N0 a N9), un panel por eBOE con el mismo eje Y.
 
     uso es core.programa.uso_de_programas(). Mismos azules por programa que las burbujas.
     """
     eboes = sorted(uso["eboe"].unique())
-    categorias = [f"N{p}" for p in range(10)]
+    if tipo == "N":
+        categorias = [f"N{p}" for p in range(10)]
+    else:                                     # los programas que aparecen, por su valor
+        categorias = list(uso.dropna(subset=["programa_num"]).sort_values("programa_num")["programa"].unique())
+    escala = sorted({float(v) for v in uso["programa_num"].dropna()})
     figura = make_subplots(rows=1, cols=max(len(eboes), 1), shared_yaxes=True, horizontal_spacing=0.03,
                            subplot_titles=[f"eBOE {e} · N {numero(uso.loc[uso['eboe'] == e, 'n'].sum(), 0)}"
                                            for e in eboes])
@@ -374,7 +394,7 @@ def barras_uso(uso: pd.DataFrame) -> go.Figure:
         sub = uso[uso["eboe"] == eboe]
         figura.add_bar(
             row=1, col=columna, x=sub["programa"], y=sub["porcentaje"], showlegend=False,
-            marker=dict(color=[AZULES[int(n)] if pd.notna(n) else GRIS for n in sub["programa_num"]],
+            marker=dict(color=[_azul_de_programa(n, escala, tipo) for n in sub["programa_num"]],
                         line=dict(color="white", width=2)),
             customdata=list(zip(sub["porcentaje"].map(lambda v: numero(v, 1)), sub["n"].map(lambda v: numero(v, 0)),
                                 sub["n_eboe"].map(lambda v: numero(v, 0)))),
@@ -1580,3 +1600,38 @@ def tendencia_semanal(tabla: pd.DataFrame, variable: str, titulo_y: str, unidad:
                           "%{customdata[2]}<extra></extra>")
     figura.update_layout(yaxis_title=titulo_y, xaxis=dict(type="category", categoryorder="array", categoryarray=eje))
     return estilo(figura, ALTURA_CHICA)
+
+
+# ---------------------------------------------------------------- paradas de planta
+
+COLOR_PARADA = "#8a8f98"      # gris: bandas de los días con parada (no se confunden con las líneas de los cambios)
+
+
+def serie_diaria_con_paradas(dias: pd.DataFrame, columna: str, nombre: str, titulo_y: str, unidad: str,
+                             decimales: int, paradas: pd.DataFrame) -> go.Figure:
+    """Una serie por día de producción (línea oscura con puntos) y una banda gris en cada día con parada.
+
+    dias: fecha_produccion, la columna y fruta_t (core.volatilizacion.eficiencias_por_dia). paradas: con minutos > 0
+    (core.paradas.con_parada), con fecha_produccion, horas y motivo; su motivo y horas van en el tooltip del día.
+    """
+    figura = go.Figure()
+    de_parada = {pd.Timestamp(f).normalize(): (m, h) for f, m, h in
+                 zip(paradas["fecha_produccion"], paradas["motivo"], paradas["horas"])}
+    for dia in de_parada:
+        figura.add_vrect(x0=dia, x1=dia + pd.Timedelta(days=1), fillcolor=COLOR_PARADA, opacity=0.18, line_width=0,
+                         layer="below")
+    datos = dias.dropna(subset=[columna]).assign(fecha=lambda d: pd.to_datetime(d["fecha_produccion"]))
+    datos = datos.sort_values("fecha")
+    detalle = [f"<br>Parada: {de_parada[f][0]} · {numero(de_parada[f][1], 1)} h" if f in de_parada else ""
+               for f in datos["fecha"].dt.normalize()]
+    # el punto va en el medio del día, así queda dentro de su banda
+    figura.add_scatter(x=datos["fecha"] + pd.Timedelta(hours=12), y=datos[columna], mode="lines+markers", name=nombre,
+                       line=dict(color=COLOR_DATOS, width=1.5), marker=dict(size=6, color=COLOR_DATOS),
+                       customdata=list(zip(datos[columna].map(lambda v: numero(v, decimales)),
+                                           datos["fruta_t"].map(lambda v: numero(v, 0)), detalle)),
+                       hovertemplate=f"%{{x|%d/%m/%Y}}<br>{nombre}: %{{customdata[0]}} {unidad} · "
+                                     "%{customdata[1]} t%{customdata[2]}<extra></extra>")
+    figura.add_scatter(x=[None], y=[None], mode="markers", name="Día con parada",
+                       marker=dict(symbol="square", size=12, color=COLOR_PARADA, opacity=0.4))
+    figura.update_layout(yaxis_title=titulo_y, xaxis=dict(title="Día de producción", tickformat="%d/%m/%y"))
+    return estilo(figura)

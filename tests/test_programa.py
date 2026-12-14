@@ -159,3 +159,22 @@ def test_frase_uso_ventana_con_programas_altos():
     datos = pd.DataFrame({"eboe": [1] * 10, "programa": ["N8"] * 6 + ["N9"] * 4, "rallado_salida": ["Ok"] * 10})
 
     assert frase_uso(datos, 1) == "El eBOE 1 trabaja el 100 % del tiempo en N7–N9."
+
+
+def test_programas_numericos_de_limon():
+    from core.programa import (escala_de_programas, etiqueta_de_programa, frase_uso, grilla, tipo_de_los_datos,
+                               valor_de_programa)
+    assert valor_de_programa("11,5", "número") == 11.5 and valor_de_programa("N3", "número") is None
+    assert valor_de_programa("N3") == 3 and valor_de_programa("9") is None        # nunca se convierten
+    assert escala_de_programas([11.5, 9.0, 11.5], "número") == [9.0, 11.5]
+    assert etiqueta_de_programa(11.5, "número") == "11,5" and etiqueta_de_programa(9.0, "número") == "9"
+    assert etiqueta_de_programa(4) == "N4"
+    assert tipo_de_los_datos(["9", "11,5"]) == "número" and tipo_de_los_datos(["N3", "9"]) == "N"
+    pares = pd.DataFrame({"eboe": [1] * 12, "programa": ["9"] * 4 + ["10"] * 4 + ["11,5"] * 4,
+                          "tph": [12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 14.0, 14.0, 14.0, 14.0],
+                          "eficiencia_pct": [80.0] * 4 + [85.0] * 4 + [88.0] * 4, "rallado_salida": [None] * 12})
+    combos = combinaciones(pares, tipo="número")
+    assert sorted(combos["programa_num"]) == [9.0, 10.0, 11.5]
+    mtph, programas, eficiencia, n = grilla(combos, 1, "número")
+    assert mtph == [12, 14] and programas == [9.0, 10.0, 11.5] and eficiencia[1][2] == 88
+    assert frase_uso(pares, 1, "número") == "El eBOE 1 trabaja el 100 % del tiempo en 9–11,5."

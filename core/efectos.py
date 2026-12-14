@@ -43,6 +43,7 @@ from core.factores import (FRUTOS_MAXIMO, ORDENES, asignar_cuartil, asignar_quin
                            etiquetas_cuartiles, etiquetas_quintiles, frutos_en_10kg, grupo_programa)
 from core.fase_pesada import CLAVES_TURNO
 from core.mensual import MESES
+from core.parametros import clave_de_rango, grupo_de_programa, rango_mtph_de
 from core.programa import numero_programa
 from core.volatilizacion import RANGOS_FP, asignar_rango, media_ic
 
@@ -82,8 +83,11 @@ def _texto(valores: pd.Series) -> pd.Series:
     return valores.map(lambda v: None if pd.isna(v) else str(v))
 
 
-def rango_mtph(mtph: pd.Series) -> pd.Series:
-    """Rango de MTPH (ETIQUETAS_MTPH); cada rango incluye su límite superior."""
+def rango_mtph(mtph: pd.Series, cortes: list[float] | None = None) -> pd.Series:
+    """Rango de MTPH; cada rango incluye su límite superior. cortes: los de la planta (Planta.cortes_mtph, con
+    core.parametros.agrupacion_planta); None = ETIQUETAS_MTPH (los de LEDESMA, para las pruebas)."""
+    if cortes is not None:
+        return pd.Series([rango_mtph_de(v, cortes) for v in mtph], index=mtph.index, dtype=object)
     return pd.cut(pd.to_numeric(mtph, errors="coerce"), CORTES_MTPH, labels=ETIQUETAS_MTPH).astype(object) \
         .where(lambda s: s.notna(), None)
 
@@ -95,13 +99,18 @@ def regimen_agua(fp_especifica: pd.Series) -> pd.Series:
                      index=valores.index, dtype=object)
 
 
-def _categorias(datos: pd.DataFrame) -> pd.DataFrame:
+def _categorias(datos: pd.DataFrame, agrupacion: dict | None = None) -> pd.DataFrame:
     """Agrega los factores categóricos a una tabla con tph, fp_especifica, aceite_fruta, frutos_10kg, programa,
-    fecha_produccion, turno y temporada (y eboe, si es por par)."""
+    fecha_produccion, turno y temporada (y eboe, si es por par). agrupacion: grupos de programa y cortes de MTPH de la
+    planta (core.parametros.agrupacion_planta); None = los de LEDESMA (N0–N3, N4–N5, N6–N9 y 11–14), para las pruebas."""
     datos = datos.copy()
-    datos["programa_grupo"] = datos["programa"].map(lambda p: grupo_programa(numero_programa(p))
-                                                    if isinstance(p, str) else None)
-    datos["mtph_rango"] = rango_mtph(datos["tph"])
+    if agrupacion is None:
+        datos["programa_grupo"] = datos["programa"].map(lambda p: grupo_programa(numero_programa(p))
+                                                        if isinstance(p, str) else None)
+        datos["mtph_rango"] = rango_mtph(datos["tph"])
+    else:
+        datos["programa_grupo"] = datos["programa"].map(lambda p: grupo_de_programa(p, agrupacion["grupos_programa"]))
+        datos["mtph_rango"] = rango_mtph(datos["tph"], agrupacion["cortes_mtph"])
     datos["fp_rango"] = asignar_rango(datos["fp_especifica"], "fp_especifica")
     datos["regimen"] = regimen_agua(datos["fp_especifica"])
     # Con cortes repetidos (por ejemplo, un período corto con valores iguales) el factor no varía: queda vacío y no
@@ -123,14 +132,14 @@ def _categorias(datos: pd.DataFrame) -> pd.DataFrame:
     return datos
 
 
-def preparar_datos(tabla: pd.DataFrame) -> pd.DataFrame:
+def preparar_datos(tabla: pd.DataFrame, agrupacion: dict | None = None) -> pd.DataFrame:
     """Un registro por par entrada/salida, con las respuestas por par y los factores. tabla:
     core.fase_pesada.tabla_fase_pesada() (pares con fp_especifica y rango_fp_ref). Agrega eficiencia_pct,
     frutos_10kg (vacío si pasa de FRUTOS_MAXIMO: error de carga) y los factores categóricos."""
     frutos = frutos_en_10kg(tabla)
     datos = tabla.assign(eficiencia_pct=tabla["eficiencia_par"] * 100,
                          frutos_10kg=frutos.where(frutos <= FRUTOS_MAXIMO))
-    return _categorias(datos)
+    return _categorias(datos, agrupacion)
 
 
 def captado_por_turno(balance: pd.DataFrame, modos: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -166,7 +175,7 @@ def captado_por_turno(balance: pd.DataFrame, modos: pd.DataFrame | None = None) 
     return turnos.reset_index(drop=True)[columnas]
 
 
-def datos_por_turno(datos: pd.DataFrame, captado: pd.DataFrame) -> pd.DataFrame:
+def datos_por_turno(datos: pd.DataFrame, captado: pd.DataFrame, agrupacion: dict | None = None) -> pd.DataFrame:
     """Un registro por turno con el aceite captado por las primarias y los factores del turno: MTPH (media de los
     eBOE), fase pesada específica (mediana), aceite en fruta y calibre (medias) y programa más usado. datos:
     preparar_datos() (con removido = entrada × eficiencia, kg/MT); captado: captado_por_turno(). De cada eBOE en
@@ -187,7 +196,7 @@ def datos_por_turno(datos: pd.DataFrame, captado: pd.DataFrame) -> pd.DataFrame:
     unidos = turnos.merge(captado, on=CLAVES_TURNO, how="inner")
     unidos["captado_kg_mt"] = unidos["captado_kgh"] / unidos["mtph_total"].where(unidos["mtph_total"] > 0)
     unidos["captado_pct"] = unidos["captado_kgh"] / unidos["removido_kgh"].where(unidos["removido_kgh"] > 0) * 100
-    return _categorias(unidos)
+    return _categorias(unidos, agrupacion)
 
 
 def correlaciones(datos: pd.DataFrame) -> pd.DataFrame:
@@ -274,9 +283,11 @@ def contraste(modelo, vector: np.ndarray) -> tuple[float, float | None] | None:
 def orden_de_niveles(factor: str, niveles) -> list[str]:
     """Niveles en el orden natural del factor (MTPH, fase pesada, meses, turnos y programas en su orden; el resto,
     alfabético o numérico)."""
-    propios = {"mtph_rango": ETIQUETAS_MTPH, "fp_rango": RANGOS_FP["fp_especifica"]["etiquetas"], "mes": MESES,
-               "turno": ORDENES["turno"], "programa_grupo": ORDENES["grupo_programa"], "regimen": REGIMENES}.get(factor)
     niveles = [str(n) for n in niveles]
+    if factor in ("mtph_rango", "programa_grupo"):          # rangos de la planta: por su valor ("≤ 9" < "9,5–10,5")
+        return sorted(niveles, key=clave_de_rango)
+    propios = {"fp_rango": RANGOS_FP["fp_especifica"]["etiquetas"], "mes": MESES, "turno": ORDENES["turno"],
+               "regimen": REGIMENES}.get(factor)
     if propios:
         return [n for n in propios if n in niveles] + sorted(n for n in niveles if n not in propios)
     return sorted(niveles, key=lambda n: (float(n), n) if n.replace(".", "", 1).isdigit() else (np.inf, n))

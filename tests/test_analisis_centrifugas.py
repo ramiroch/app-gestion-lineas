@@ -36,7 +36,7 @@ def muestra(codigo, fecha_hora, fase, aceite=None, turno="T", temporada=2026, **
             "proceso": 1, "fase": fase, "fruta": "N Val S/R", "analista": "Pérez", "caudal_lh": None, "aceite_pct": aceite, "titulada": True,
             "solidos_pct": None, "solidos_marca": None, "solidos_texto": None, "cp_liviana_bar": None,
             "cp_liviana_marca": None, "cp_pesada_bar": None, "t_descarga_s": None, "revisar": None, "copiada": False,
-            "fecha_original": None, "origen": "planilla › Datos › fila 3",
+            "sin_identificar": False, "fecha_original": None, "origen": "planilla › Datos › fila 3",
             "fecha_produccion": pd.Timestamp(fecha_hora).normalize(), "turno": turno} | datos
 
 
@@ -353,3 +353,49 @@ def test_agua_trae_la_ventana_del_turno():
                          pd.DataFrame(columns=["fecha_produccion", "turno", "lugar", "eboe", "caudal_fase_pesada"]))
     tarde = agua[agua["turno"] == "T"].iloc[0]
     assert tarde["momento"] == pd.Timestamp("2026-07-01 15:10") and tarde["etiqueta"] == "en paralelo (inferido)"
+
+
+# ---------------------------------------------------------------- varias plantas: orden, no identificadas, primarias
+
+def test_orden_de_los_equipos_por_codigo():
+    from core.analisis_centrifugas import orden_equipos
+    datos = tabla(muestreo("PUL", "2026-07-01 08:00"), muestreo("CEN-2", "2026-07-01 08:00"),
+                  muestreo("SEC-B", "2026-07-01 08:00"), muestreo("CEN-1", "2026-07-01 08:00"))
+    # por código: CEN-1, CEN-2, PUL, SEC-B (en LEDESMA, LED-CEN-01… LED-CSE-01… LED-PUL-01 da ORDEN_EQUIPOS)
+    assert orden_equipos(datos) == ["ESE 230 (1)", "ESE 230 (2)", "OSD 60", "ESB 130"]
+    assert orden_equipos(datos.iloc[0:0]) == []
+
+
+def test_primaria_no_identificada_fuera_de_las_comparaciones_y_dentro_del_total():
+    from core.analisis_centrifugas import REVISAR_PRIMARIA_NO_IDENTIFICADA, resumen_temporadas
+    datos = tabla(muestreo("CEN-1", "2026-07-01 08:00"), muestreo("CEN-1", "2026-07-01 10:00"))
+    marcada = datos["fecha_hora"] == pd.Timestamp("2026-07-01 10:00")
+    datos.loc[marcada, "sin_identificar"] = True
+    datos.loc[marcada, "revisar"] = REVISAR_PRIMARIA_NO_IDENTIFICADA
+    balance = balance_por_muestreo(por_muestreo(datos))
+    assert balance["sin_identificar"].tolist() == [False, True]
+    valores = valores_por_variable(datos, balance)
+    assert (valores["fecha_hora"] == pd.Timestamp("2026-07-01 10:00")).sum() == 0       # fuera de la tabla por equipo
+    resumen = resumen_temporadas(datos, balance, pd.DataFrame(columns=["temporada", "modo"]),
+                                 pd.DataFrame(columns=["fecha_produccion", "fruta_t"]))
+    assert resumen["n_eficiencia"].iloc[0] == 2                                           # dentro del total
+
+
+def test_comparar_primarias_por_temporada_y_en_los_mismos_meses():
+    from core.analisis_centrifugas import comparar_primarias, orden_equipos
+    grupos = [muestreo("CEN-1", f"2025-0{m}-{d:02d} 08:00", temporada=2025,
+                       aceites={"descarga": 0.2 + d / 100}) for m in (5, 6) for d in range(1, 6)]
+    grupos += [muestreo("CEN-2", f"2025-06-{d:02d} 09:00", temporada=2025, aceites={"descarga": 0.5 + d / 100})
+               for d in range(1, 6)]
+    datos = tabla(*grupos)
+    valores = valores_por_variable(datos, balance_por_muestreo(por_muestreo(datos)))
+    todos = comparar_primarias(valores, orden_equipos(datos))
+    descarga = todos[todos["variable"] == "aceite_descarga"].set_index("equipo")
+    assert descarga.loc["ESE 230 (1)", "n"] == 10 and descarga.loc["ESE 230 (2)", "n"] == 5
+    assert descarga.loc["ESE 230 (2)", "diferencia"] == pytest.approx(0.53 - 0.23)
+    assert descarga.loc["ESE 230 (2)", "p"] < 0.05 and pd.isna(descarga.loc["ESE 230 (1)", "p"])
+    mismos = comparar_primarias(valores, orden_equipos(datos), mismos_meses=True)
+    assert mismos[mismos["variable"] == "aceite_descarga"].set_index("equipo").loc["ESE 230 (1)", "n"] == 5
+    assert mismos["meses"].iloc[0] == "2025-06"
+    una_sola = comparar_primarias(valores[valores["equipo"] == "ESE 230 (1)"], orden_equipos(datos))
+    assert una_sola.empty                                                   # con una sola primaria no se compara

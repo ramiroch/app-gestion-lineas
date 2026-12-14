@@ -20,7 +20,10 @@ from core.gestion_alertas import (SIGUIENTES, cambiar_estado, carta_de_alerta, d
                                   listar_alertas)
 from core.limites import VARIABLES_CONTROL
 from core.models import Alerta, Planta
-from filtros import barra_filtros, filtros_elegidos, motor, planta_elegida
+from core.aplicabilidad import PARADAS
+from core.paradas import del_periodo, textos_paradas
+from core.turnos import fecha_produccion
+from filtros import aplica_planta, barra_filtros, filtros_elegidos, motor, paradas_planta, planta_elegida
 from graficos import carta_alerta
 from presentacion import en_presentacion
 
@@ -98,6 +101,11 @@ with crear_sesion(motor()) as sesion:
                   if alerta.cerrada_en else ""))
     if alerta.comentario:
         st.info(alerta.comentario)
+    if not aplica_planta(planta_id)[PARADAS]:          # paradas de planta en los días del episodio
+        dias = del_periodo(paradas_planta(planta_id), alerta.fecha_produccion,
+                           fecha_produccion(planta, alerta.fin or alerta.fecha_hora))
+        for texto in textos_paradas(dias):
+            st.info(f"Parada ese día: {texto}. Un turno con parada tiene menos muestras y otra operación.")
     for carta in carta_de_alerta(sesion, planta, alerta):
         st.plotly_chart(carta_alerta(carta), width="stretch")
     datos = datos_de_alerta(sesion, planta, alerta)

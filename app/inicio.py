@@ -23,7 +23,9 @@ from core.inicio import (cargar_flowsheet, datos_flowsheet, logo_planta, objetiv
 from core.models import Planta
 from core.turnos import fecha_produccion
 from estilo import encabezado_cobrand, titulo_planta
-from filtros import PLANTA_POR_DEFECTO, cambios_planta, fijar_filtros, motor, plantas
+from core.aplicabilidad import JUGO, PARADAS
+from core.paradas import del_periodo, resumen_paradas
+from filtros import PLANTA_POR_DEFECTO, aplica_planta, cambios_planta, fijar_filtros, motor, paradas_planta, plantas
 from graficos import flowsheet, marcar_cambios, tendencia_semanal as grafico_tendencia
 from core.cambios_operativos import marcas, periodo_de
 from presentacion import en_presentacion
@@ -144,15 +146,28 @@ aceite, jugo = tarjetas["rendimiento_aceite"], tarjetas["rendimiento_concentrado
 columnas[0].metric("Rendimiento de aceite", _valor(aceite["valor"], "kg/MT", 2), border=True,
                    help="Σ aceite envasado / Σ fruta procesada de los turnos aprobados con los dos datos (como "
                         f"Análisis › Proceso). {_n(aceite['n'], 'turnos')}.{aviso_borradores}")
-columnas[1].metric("Rendimiento de jugo concentrado 65 °Bx", _valor(jugo["valor"], "kg/MT", 1), border=True,
+aplica = aplica_planta(planta_id)
+siguiente = iter(columnas[1:])
+if not aplica[JUGO]:                                    # sin jugo concentrado en la planta, la tarjeta no va
+    next(siguiente).metric("Rendimiento de jugo concentrado 65 °Bx", _valor(jugo["valor"], "kg/MT", 1), border=True,
                    delta=jugo["nota"] or None, delta_color="off", delta_arrow="off",
                    help="Σ jugo concentrado 65 °Bx / Σ fruta procesada de los días con concentrado (se envasa por "
                         "tanda: por día o período, nunca por turno; como Análisis › Proceso). Solo turnos aprobados. "
                         f"{_n(jugo['n'], 'días')}.{aviso_borradores}"
                         + (f" {jugo['nota']}: el concentrado de esa temporada no tiene el °Bx verificado."
                            if jugo["nota"] else ""))
-columnas[2].metric("Alertas abiertas", numero(tarjetas["alertas"], 0), border=True,
-                   help="Alertas abiertas o en análisis de la planta (no dependen del período).")
+next(siguiente).metric("Alertas abiertas", numero(tarjetas["alertas"], 0), border=True,
+                       help="Alertas abiertas o en análisis de la planta (no dependen del período).")
+if not aplica[PARADAS]:                                 # paradas de planta (hoja DT de SMNI)
+    paradas = resumen_paradas(del_periodo(paradas_planta(planta_id), desde, hasta))
+    detalle = "; ".join(f"{p['motivo']} {numero(p['horas'], 1)} h ({numero(p['dias'], 0)} "
+                        f"{'día' if p['dias'] == 1 else 'días'})" for p in paradas["por_motivo"])
+    next(siguiente).metric("Horas sin procesar", f"{numero(paradas['horas'], 1)} h", border=True,
+                           delta=f"{numero(paradas['dias'], 0)} {'día' if paradas['dias'] == 1 else 'días'} con parada",
+                           delta_color="off", delta_arrow="off",
+                           help="Σ tiempo sin procesar de los días de producción del período (registro de paradas; "
+                                "por día: no depende del turno elegido). Por motivo: " + (detalle or "sin paradas") +
+                                ". El detalle por mes, en Análisis › Período.")
 if borradores:
     st.caption(aviso_borradores.strip() + " Se aprueban en la página Producción.")
 

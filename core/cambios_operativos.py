@@ -23,7 +23,7 @@ from core.analisis_centrifugas import agua_por_eboe, balance_por_muestreo, por_m
 from core.cambios import a_texto, exigir_permiso, fila_completa, nuevo_grupo, registrar
 from core.capacidad import normalidad
 from core.efectos import captado_por_turno, datos_por_turno, preparar_datos
-from core.fase_pesada import PARAMETROS_FP, tabla_fase_pesada
+from core.fase_pesada import PARAMETROS_FP, tabla_para_modelos
 from core.models import (CATEGORIAS_CAMBIO_OPERATIVO, ORIGENES_CAMBIO_OPERATIVO, CambioOperativo, Equipo, Linea,
                          Planta)
 from core.parametros import ParametrosIncompletos, validar_parametros
@@ -235,8 +235,8 @@ def valores_kpi(sesion, planta: Planta, desde: datetime, hasta: datetime, eboe: 
         parametros = validar_parametros(planta, PARAMETROS_FP)
     except ParametrosIncompletos:
         parametros = None
-    if parametros is not None and not balance.empty and not pares_planta.empty:
-        turnos = datos_por_turno(preparar_datos(tabla_fase_pesada(pares_planta, parametros)),
+    if not balance.empty and not pares_planta.empty:       # el captado no usa el balance de fase pesada
+        turnos = datos_por_turno(preparar_datos(tabla_para_modelos(pares_planta, parametros)),
                                  captado_por_turno(balance, modos))
         if "captado_pct" in turnos:
             valores["captado"] = tabla(turnos, "captado_pct")

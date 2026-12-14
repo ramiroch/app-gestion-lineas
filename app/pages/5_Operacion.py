@@ -20,7 +20,9 @@ from core.operacion import (FRACCION_CARGA_BAJA, NOTA_HOROMETRO, NOTA_TON, carga
                             frase_horas, frase_lab_plc, frase_marcha, horas_operacion, horometro, laboratorio_vs_plc,
                             marcha_y_paradas, texto_horas, uso_programas_plc, ventana_temporada)
 from descargas import Descargas
-from filtros import barra_filtros, filtros_elegidos, hora_inicio_planta, planta_elegida, plc_planta, tabla_planta
+from core.aplicabilidad import PLC
+from filtros import (aplica_planta, barra_filtros, filtros_elegidos, hora_inicio_planta, planta_elegida, plc_planta,
+                     tabla_planta)
 from graficos import columnas_agrupadas, lineas_por_eboe
 
 
@@ -186,7 +188,8 @@ if filtros is None:             # la planta no tiene análisis: la barra ya lo a
 planta_id = planta_elegida()
 plc = plc_planta(planta_id)
 if plc.empty:
-    st.info("No hay datos del PLC de esta planta. Cargalos con: python -m core.importar_plc")
+    st.info(aplica_planta(planta_id)[PLC] or "No hay datos del PLC de esta planta. Cargalos con: "
+            "python -m core.importar_plc")
     st.stop()
 analisis_planta = filtrar(tabla_planta(planta_id), replace(filtros, desde=None, hasta=None, turnos=[], procesos=[],
                                                            programas=[]))

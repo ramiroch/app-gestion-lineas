@@ -122,6 +122,22 @@ def tabla_fase_pesada(pares: pd.DataFrame, parametros: dict) -> pd.DataFrame:
                         fp_especifica=datos["caudal_fase_pesada"] / mtph)
 
 
+def tabla_sin_balance(pares: pd.DataFrame) -> pd.DataFrame:
+    """Para una planta sin los parámetros del balance (PARAMETROS_FP): los pares con fp_especifica (m³/t = caudal real
+    del laboratorio / MTPH, no usa el balance) y las columnas del balance vacías (removido, requerido, coherente,
+    rango_fp_pct, requerido_ref, rango_fp_ref), así los modelos de core.efectos funcionan sin el rango de fase pesada."""
+    mtph = pares["tph"].where(pares["tph"] > 0)
+    vacias = {c: pd.Series(float("nan"), index=pares.index)
+              for c in ("requerido", "coherente", "rango_fp_pct", "requerido_ref", "rango_fp_ref")}
+    return pares.assign(removido=pares["aceite_fruta"] * pares["eficiencia_par"], **vacias,
+                        fp_especifica=pares["caudal_fase_pesada"] / mtph)
+
+
+def tabla_para_modelos(pares: pd.DataFrame, parametros: dict | None) -> pd.DataFrame:
+    """tabla_fase_pesada() si la planta tiene los parámetros del balance; si no (parametros None), tabla_sin_balance()."""
+    return tabla_fase_pesada(pares, parametros) if parametros is not None else tabla_sin_balance(pares)
+
+
 def parametros_fase_pesada(planta) -> dict:
     """Los parámetros del balance de la planta (core.parametros: error claro si falta alguno)."""
     return validar_parametros(planta, PARAMETROS_FP)

@@ -205,3 +205,19 @@ def test_turno_sin_evaluar_no_crea_alertas_al_corregir(sesion):  # noqa: F811
                             datetime(2026, 7, 1, 14))
     assert resultado["alertas"] == [] and sesion.scalars(select(Alerta)).all() == []
     assert evaluar_turnos_cerrados(sesion, planta, datetime(2026, 7, 1, 14, 5), "Ramiro") == []   # ya está marcado
+
+
+def test_validar_un_valor_reportado_y_programas_numericos():
+    from core.edicion import programa_valido, validar_valores
+    from core.models import Planta as PlantaModelo
+    planta = PlantaModelo(nombre="Sur", pais="X", grupos_programa="≤ 9; 9,5–10,5; ≥ 11", cortes_mtph="11, 13, 15")
+
+    class SinBase:
+        def get(self, *_):
+            return None
+    valores = {"peso_muestra_g": None, "vol_ml": None, "normalidad": None, "valor_reportado": 5.4, "analista": None}
+    errores = validar_valores(SinBase(), planta, "analisis_scott", valores)
+    assert errores == ["El proceso no es de esta planta."]          # sin g, mL, normalidad ni analista: vale
+    assert "negativo" in validar_valores(SinBase(), planta, "analisis_scott", valores | {"valor_reportado": -1})[0]
+    assert programa_valido(planta, "11,5") and programa_valido(planta, "N3") and not programa_valido(planta, "abc")
+    assert not programa_valido(PlantaModelo(nombre="Norte", pais="X"), "11,5")      # sin grupos: solo PROGRAMAS

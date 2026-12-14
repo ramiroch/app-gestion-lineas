@@ -107,6 +107,7 @@ def base_con_operadores(sesion, planta, tmp_path, monkeypatch):  # noqa: F811
         lectura.operador = "Pérez" if (lectura.equipo.numero + lectura.fecha_hora.hour // 2) % 2 else "Gómez"
     planta.omega_licor_objetivo_pct, planta.omega_fp_pct = 0.9, 0.1
     planta.caudal_aspersores_lh, planta.eficiencia_ref_rango_pct = 350.0, 85.0
+    planta.grupos_programa, planta.cortes_mtph = "N0–N3; N4–N5; N6–N9", "11, 12, 13, 14"   # los ajustes por programa y MTPH
     carpeta_app = Path(__file__).resolve().parent.parent / "app"
     monkeypatch.chdir(carpeta_app)
 

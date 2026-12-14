@@ -234,3 +234,21 @@ def test_ultima_fecha_de_cualquier_dato_cierra_los_atajos(sesion, planta):
     assert op["temporadas"][2025][1] == date(2025, 6, 10)                       # las otras temporadas no cambian
     assert rango_de_atajo(ATAJO_SEMANA, op) == (date(2026, 6, 28), date(2026, 7, 4))
     assert opciones(tabla_analisis(sesion, planta.id))["ultima_fecha"] == date(2026, 7, 1)
+
+
+def test_proceso_fuera_de_las_comparaciones():
+    """La fruta de verano de SMNI (en_comparaciones = no): fuera si no se pide período ni proceso, fuera del rango de
+    la temporada, y con su etiqueta en la lista de procesos."""
+    import pandas as pd
+    from core.analisis import Filtros, filtrar, opciones
+    tabla = pd.DataFrame({
+        "fecha_hora": pd.to_datetime(["2026-01-20 08:00", "2026-04-15 08:00", "2026-05-01 08:00"]),
+        "fecha_produccion": pd.to_datetime(["2026-01-20", "2026-04-15", "2026-05-01"]),
+        "temporada": [2026] * 3, "proceso": [0, 1, 1], "proceso_id": [7, 8, 8], "eboe": [1] * 3, "turno": ["M"] * 3,
+        "programa": ["9"] * 3, "en_comparaciones": [False, True, True], "proceso_etiqueta": ["verano 2026", None, None]})
+    assert len(filtrar(tabla, Filtros())) == 2                                   # comparaciones: sin el verano
+    assert len(filtrar(tabla, Filtros(procesos=[7]))) == 1                        # eligiendo su proceso
+    assert len(filtrar(tabla, Filtros(desde=date(2026, 1, 1), hasta=date(2026, 12, 31)))) == 3   # o sus fechas
+    op = opciones(tabla)
+    assert op["temporadas"][2026] == (date(2026, 4, 15), date(2026, 5, 1))
+    assert op["procesos"] == {"2026 · verano 2026": 7, "2026 · P01": 8}

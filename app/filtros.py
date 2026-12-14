@@ -21,7 +21,9 @@ from core.db import crear_motor, crear_sesion
 from core.produccion import tabla_produccion, toneladas_por_turno
 from core.models import Planta
 from core.operacion import lecturas_plc, preparar_plc
-from core.parametros import ParametrosIncompletos, validar_parametros
+from core.parametros import ParametrosIncompletos, agrupacion_planta, validar_parametros
+from core.aplicabilidad import aplicabilidad
+from core.paradas import tabla_paradas
 from core.analisis_centrifugas import balance_por_muestreo, por_muestreo, rangos_centrifugas, tabla_muestras
 from core.capacidad import limites_capacidad
 from core.cambios_operativos import listar_cambios
@@ -333,3 +335,34 @@ def barra_filtros():
 if __name__ == "__main__":      # streamlit run app/filtros.py: prueba de la barra sola
     st.title("Prueba de la barra de filtros")
     st.dataframe(barra_filtros(), hide_index=True)
+
+
+@st.cache_data(ttl=600)
+def agrupacion_de_planta(planta_id: int) -> dict:
+    """Grupos de programa y cortes de MTPH de la planta para los modelos (core.parametros.agrupacion_planta). Da
+    ParametrosIncompletos, con el mensaje para la pantalla, si falta alguno."""
+    with crear_sesion(motor()) as sesion:
+        return agrupacion_planta(sesion.get(Planta, planta_id))
+
+
+def parametros_balance_o_nada(planta_id: int) -> dict | None:
+    """Parámetros del balance de fase pesada de la planta, o None si le falta alguno (los modelos usan entonces
+    core.fase_pesada.tabla_sin_balance)."""
+    try:
+        return parametros_fase_pesada_planta(planta_id)
+    except ParametrosIncompletos:
+        return None
+
+
+@st.cache_data(ttl=600)
+def aplica_planta(planta_id: int) -> dict:
+    """Qué análisis aplican a la planta (core.aplicabilidad): {análisis: None si aplica, o el motivo}."""
+    with crear_sesion(motor()) as sesion:
+        return aplicabilidad(sesion, planta_id)
+
+
+@st.cache_data(ttl=600)
+def paradas_planta(planta_id: int):
+    """Paradas de la planta (core.paradas.tabla_paradas), en caché 10 minutos."""
+    with crear_sesion(motor()) as sesion:
+        return tabla_paradas(sesion, planta_id)

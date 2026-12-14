@@ -31,12 +31,12 @@ COLUMNAS = ["analisis_id", "fecha_hora", "fecha_produccion", "turno", "temporada
             "proceso", "eboe", "lugar", "analista", "aceite_fruta", "eficiencia_par", "programa", "tph",
             "caudal_fase_pesada", "rallado", "peso_muestra_g", "vol_ml", "blanco_ml", "normalidad", "n_frutos",
             "peso_fruta_kg", "calidad", "fruta", "programa_plc", "ton_set_plc", "ton_calc_plc",
-            "horometro_plc", "revisar"]
+            "horometro_plc", "revisar", "en_comparaciones", "proceso_etiqueta"]
 TIPO_EMULSION = "emulsión"
 COLUMNAS_EMULSION = ["analisis_id", "fecha_hora", "fecha_produccion", "turno", "temporada", "proceso_id",
                      "proceso", "eboe", "analista", "aceite_emulsion", "brix", "ph", "programa", "tph",
                      "caudal_fase_pesada", "programa_plc", "ton_set_plc", "ton_calc_plc",
-                     "horometro_plc"]
+                     "horometro_plc", "en_comparaciones", "proceso_etiqueta"]
 TOLERANCIA_PLC = pd.Timedelta(minutes=10)      # lectura del PLC más cercana al análisis: ± 10 min
 # Columnas de la lectura del PLC → columnas que se agregan a cada análisis
 COLUMNAS_UNION_PLC = {"programa": "programa_plc", "ton_seteadas": "ton_set_plc", "ton_calculadas": "ton_calc_plc"}
@@ -96,6 +96,7 @@ def _leer(sesion: Session, planta_id: int, tipos_punto, desde: datetime | None =
             "fecha_produccion": fecha_produccion(planta, a.fecha_hora),
             "turno": turno_de(planta, a.fecha_hora).nombre,
             "temporada": a.proceso.temporada, "proceso_id": a.proceso_id, "proceso": a.proceso.numero,
+            "en_comparaciones": a.proceso.en_comparaciones is not False, "proceso_etiqueta": a.proceso.etiqueta,
             "eboe": equipo.numero, "analista": a.analista,
             "programa": lectura.programa if lectura else None,
             "tph": lectura.tph if lectura else None,
@@ -236,8 +237,15 @@ def _eficiencias_de_pares(tabla: pd.DataFrame) -> pd.Series:
 
 
 def filtrar(tabla: pd.DataFrame, filtros: Filtros) -> pd.DataFrame:
-    """Filas de tabla_analisis() que cumplen todos los filtros (los vacíos no filtran)."""
+    """Filas de tabla_analisis() que cumplen todos los filtros (los vacíos no filtran).
+
+    Los procesos fuera de las comparaciones (Proceso.en_comparaciones = no, por ejemplo la fruta de verano de SMNI)
+    quedan afuera cuando no se pide un período (los análisis que comparan temporadas) ni ese proceso: se ven eligiendo
+    sus fechas o su proceso en la barra.
+    """
     seleccion = pd.Series(True, index=tabla.index)
+    if "en_comparaciones" in tabla and filtros.desde is None and filtros.hasta is None and not filtros.procesos:
+        seleccion &= tabla["en_comparaciones"].fillna(True).astype(bool)
     if filtros.desde is not None:
         seleccion &= tabla["fecha_produccion"] >= pd.Timestamp(filtros.desde)
     if filtros.hasta is not None:
@@ -313,8 +321,13 @@ def opciones(tabla: pd.DataFrame, ultima_fecha: date | None = None) -> dict:
     análisis, cierra ahí los atajos (la temporada más reciente, si es del mismo año, y el último mes y semana).
     """
     fechas = tabla["fecha_produccion"].dt.date
-    por_temporada = fechas.groupby(tabla["temporada"])
-    procesos = tabla[["temporada", "proceso", "proceso_id"]].drop_duplicates().sort_values(["temporada", "proceso"])
+    # El rango de cada temporada, sin los procesos fuera de las comparaciones (la fruta de verano de SMNI).
+    comparables = (tabla["en_comparaciones"].fillna(True).astype(bool) if "en_comparaciones" in tabla
+                   else pd.Series(True, index=tabla.index))
+    por_temporada = fechas[comparables].groupby(tabla.loc[comparables, "temporada"])
+    columnas_proceso = ["temporada", "proceso", "proceso_id"] + (["proceso_etiqueta"] if "proceso_etiqueta" in tabla
+                                                                  else [])
+    procesos = tabla[columnas_proceso].drop_duplicates().sort_values(["temporada", "proceso"])
     # Orden de los turnos dentro del día de producción: por la hora más temprana de cada uno,
     # contada desde el inicio del día (así N, que cruza la medianoche, queda último).
     turnos = tabla.assign(_hora=(tabla["fecha_hora"] - tabla["fecha_produccion"])).groupby("turno")["_hora"].min()
@@ -329,7 +342,10 @@ def opciones(tabla: pd.DataFrame, ultima_fecha: date | None = None) -> dict:
         "eboes": sorted(tabla["eboe"].unique().tolist()),
         "turnos": turnos.sort_values().index.tolist(),
         "programas": sorted(tabla["programa"].dropna().unique().tolist()),
-        "procesos": {f"{t} · P{n:02d}": int(i) for t, n, i in procesos.itertuples(index=False)},
+        "procesos": {(f"{t} · {fila.get('proceso_etiqueta')}" if isinstance(fila.get("proceso_etiqueta"), str)
+                      else f"{t} · P{n:02d}"): int(i)
+                     for t, n, i, fila in zip(procesos["temporada"], procesos["proceso"], procesos["proceso_id"],
+                                              procesos.to_dict("records"))},
         "temporadas": temporadas,
         "ultima_fecha": ultima,
     }

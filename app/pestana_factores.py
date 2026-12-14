@@ -29,7 +29,9 @@ from core.formato import numero, texto_p
 from core.repetidas import sin_entradas_repetidas
 from core.precios import SIN_PRECIOS, UNIDADES, Precios, guardar_precios, leer_precios, usd
 from descargas import Descargas
-from filtros import (casilla_repetidas, filtros_elegidos, planta_elegida, produccion_planta, tabla_emulsion_planta, tabla_planta,
+from core.aplicabilidad import JUGO, PLC
+from core.parametros import ParametrosIncompletos
+from filtros import (agrupacion_de_planta, aplica_planta, casilla_repetidas, filtros_elegidos, planta_elegida, produccion_planta, tabla_emulsion_planta, tabla_planta,
                      toneladas_planta)
 from graficos import GRIS, barras_importancia, cascada, cascada_pasos, columnas_agrupadas, intervalos, intervalos_agrupados
 
@@ -46,7 +48,7 @@ VARIABLES_CATEGORIA = [("eficiencia_pct", "Eficiencia (%)", "la eficiencia", "%"
 def pares_planta(planta_id: int) -> pd.DataFrame:
     """Pares de toda la planta (sin filtrar) con calibre, calidad, día del proceso, residual y removido."""
     fruta = agregar_dia_proceso(tabla_planta(planta_id))     # el día del proceso, con la planta completa
-    return preparar_pares(pares_con_emulsion(fruta, tabla_emulsion_planta(planta_id)))
+    return preparar_pares(pares_con_emulsion(fruta, tabla_emulsion_planta(planta_id)), agrupacion_de_planta(planta_id))
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -270,8 +272,8 @@ def bloque_esponja(pares: pd.DataFrame, cortes: list[float], toneladas: pd.DataF
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def justa_en_cache(pares: pd.DataFrame, cortes: list[float], cortes_emulsion: list[float]):
-    datos = preparar_celdas(pares, cortes, cortes_emulsion)
+def justa_en_cache(pares: pd.DataFrame, cortes: list[float], cortes_emulsion: list[float], agrupacion: dict):
+    datos = preparar_celdas(pares, cortes, cortes_emulsion, agrupacion)
     return datos, comparacion_justa(datos)
 
 
@@ -296,12 +298,12 @@ def bloque_justa(pares: pd.DataFrame, otros: pd.DataFrame, fuente: str, cortes: 
     if not casilla_repetidas("justa_repetidas"):
         pares, otros = sin_entradas_repetidas(pares), sin_entradas_repetidas(otros)
         st.caption("Sin las entradas repetidas en varios eBOE (posible copia).")
-    datos, resumen = justa_en_cache(pares, cortes, cortes_emulsion)
+    datos, resumen = justa_en_cache(pares, cortes, cortes_emulsion, agrupacion_de_planta(planta_elegida()))
     if resumen.empty:
         st.info("Hace falta más de un eBOE para comparar.")
         return
     st.markdown(f"**{frase_justa(resumen)}**")
-    otra = justa_en_cache(otros, cortes, cortes_emulsion)[1]
+    otra = justa_en_cache(otros, cortes, cortes_emulsion, agrupacion_de_planta(planta_elegida()))[1]
     if not otra.empty:
         st.caption(f"Con el programa y la MTPH {del_fuente(otra_fuente(fuente))}: {frase_justa(otra)}")
     st.info(NOTA_JUSTA)
@@ -524,7 +526,8 @@ def bloque_balance(produccion: pd.DataFrame, pares: pd.DataFrame, precios: Preci
                f"los eBOE en marcha. Ignora fechas, proceso, eBOE y programa de la barra (respeta el turno). Se excluyen "
                f"los días con menos de {FRUTA_MINIMA_DIA} MT, sin concentrado, sin muestras de los eBOE o con valores "
                "fuera de rango.")
-    dias, excluidos = separar_dias_balance(dias_balance(turnos_balance(produccion, pares)))
+    agrupacion = agrupacion_de_planta(planta_elegida())
+    dias, excluidos = separar_dias_balance(dias_balance(turnos_balance(produccion, pares, agrupacion), agrupacion))
     if dias.empty:
         st.info("No hay días con producción y muestras con estos filtros.")
         return {}
@@ -611,6 +614,11 @@ def bloque_balance(produccion: pd.DataFrame, pares: pd.DataFrame, precios: Preci
 def pestana_factores(registro: Descargas) -> None:
     filtros = filtros_elegidos()
     planta_id = planta_elegida()
+    try:
+        agrupacion = agrupacion_de_planta(planta_id)          # grupos de programa de la planta
+    except ParametrosIncompletos as error:
+        st.warning(str(error))
+        return
     crudos = pares_planta(planta_id)
     todos, excluidos = separar_errores(crudos)
     toneladas = toneladas_planta(planta_id)
@@ -644,12 +652,18 @@ def pestana_factores(registro: Descargas) -> None:
     cortes_emulsion = cortes_cuartiles(todos["aceite_emulsion"])     # todo el histórico, sin filtros
     bloque_esponja(pares_temporadas, cortes_emulsion, toneladas, registro)
     st.markdown("---")
-    fuente = st.radio("Fuente del programa y la MTPH (comparación justa y modelos)", FUENTES, horizontal=True,
-                      key="factores_fuente")
-    st.caption("PLC: programa (solo N0–N9) y TON calculadas de la lectura del PLC más cercana (± 10 min). El PLC empieza "
-               "en marzo de 2026: con esta fuente solo entran los pares de 2026. Laboratorio: lo anotado en la planilla "
-               "(la Ton/H es el setpoint). Debajo de cada resultado se muestra el de la otra fuente.")
-    por_fuente = {f: (con_fuente_pares(pares_temporadas, f), con_fuente_pares(pares_filtrados, f)) for f in FUENTES}
+    if aplica_planta(planta_id)[PLC]:                      # sin PLC: solo lo anotado por el laboratorio
+        fuente = "Laboratorio"
+        st.caption("Programa y MTPH de la comparación justa y los modelos: los anotados en la planilla del laboratorio "
+                   "(la planta no tiene datos del PLC).")
+    else:
+        fuente = st.radio("Fuente del programa y la MTPH (comparación justa y modelos)", FUENTES, horizontal=True,
+                          key="factores_fuente")
+        st.caption("PLC: programa (solo N0–N9) y TON calculadas de la lectura del PLC más cercana (± 10 min). El PLC "
+                   "empieza en marzo de 2026: con esta fuente solo entran los pares de 2026. Laboratorio: lo anotado en "
+                   "la planilla (la Ton/H es el setpoint). Debajo de cada resultado se muestra el de la otra fuente.")
+    por_fuente = {f: (con_fuente_pares(pares_temporadas, f, agrupacion), con_fuente_pares(pares_filtrados, f, agrupacion))
+                  for f in FUENTES}
     otra = otra_fuente(fuente)
     bloque_justa(por_fuente[fuente][0], por_fuente[otra][0], fuente, cortes, cortes_emulsion, registro)
     bloque_modelo(por_fuente[fuente][1], por_fuente[otra][1], fuente, registro)
@@ -658,8 +672,13 @@ def pestana_factores(registro: Descargas) -> None:
     produccion = produccion_planta(planta_id)
     if filtros.turnos:
         produccion = produccion[produccion["turno"].isin(filtros.turnos)]
-    balance = bloque_balance(produccion, filtrar(todos, replace(filtros_sin_periodo(filtros), eboes=[], programas=[])),
-                             precios, registro)
+    if aplica_planta(planta_id)[JUGO]:
+        st.subheader("8. Balance aceite–jugo")
+        st.info(aplica_planta(planta_id)[JUGO])
+        balance = {}
+    else:
+        balance = bloque_balance(produccion, filtrar(todos, replace(filtros_sin_periodo(filtros), eboes=[],
+                                                                   programas=[])), precios, registro)
 
     with resumen:
         st.subheader("Resumen")
@@ -668,7 +687,7 @@ def pestana_factores(registro: Descargas) -> None:
                    modelo_en_cache(por_fuente[fuente][1], "eficiencia_pct", False))
         for frase in resumen_factores(quintiles, eboes, descomposicion, perdido, comparacion, nueva,
                                       precios.aceite_usd_kg, esponja=esponja,
-                                      justa=justa_en_cache(por_fuente[fuente][0], cortes, cortes_emulsion)[1],
+                                      justa=justa_en_cache(por_fuente[fuente][0], cortes, cortes_emulsion, agrupacion)[1],
                                       modelos=modelos, balance=balance):
             st.markdown(f"- {frase}")
         st.caption(f"La comparación entre eBOE y los modelos usan la eficiencia, con el programa y la MTPH "

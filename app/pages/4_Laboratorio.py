@@ -26,7 +26,8 @@ from core.laboratorio import (DIAS_MISMA_NORMALIDAD, ERROR_MAXIMO_PCT, N_MINIMO_
                               resumen_hallazgos)
 from core.mensual import eje_de_meses
 from descargas import Descargas
-from filtros import barra_filtros, filtros_elegidos, planta_elegida, tabla_planta
+from core.aplicabilidad import TITULACION
+from filtros import aplica_planta, barra_filtros, filtros_elegidos, planta_elegida, tabla_planta
 from graficos import (COLOR_DATOS, COLORES, GRIS, barras_por_lugar, boxplot_por_analista, columnas_mensuales,
                       dispersion_por_lugar, grafico_normalidad, grafico_probabilidad, histograma_forma,
                       histograma_grupos, intervalos, mapa_digitos)
@@ -383,6 +384,9 @@ if filtros is None:      # la planta no tiene análisis: la barra ya lo avisó
     st.stop()
 if datos.empty:
     st.info("No hay muestras con estos filtros.")
+    st.stop()
+if aplica_planta(planta_elegida())[TITULACION]:      # la planta manda el resultado: no hay titulación que revisar
+    st.info(aplica_planta(planta_elegida())[TITULACION])
     st.stop()
 
 with st.expander("Parámetros"):

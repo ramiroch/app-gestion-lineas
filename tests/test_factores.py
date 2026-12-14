@@ -553,3 +553,19 @@ def test_diferencia_entre_programas_altos_y_bajos():
     assert (d["alto"], d["bajo"], d["n_alto"], d["n_bajo"]) == (72.0, 75.0, 1, 2)
     assert d["pct"] == pytest.approx(-4.0)                                            # (72 − 75) / 75
     assert diferencia_programas(datos[datos["grupo_programa"] != "N6–N9"])["pct"] is None
+
+
+def test_grupos_de_programa_de_la_planta():
+    from core.factores import _grupos_de, grupo_programa, numero_de_programa
+    from core.parametros import leer_grupos_programa
+    naranja = {"grupos_programa": leer_grupos_programa("N0–N3; N4–N5; N6–N9")}
+    limon = {"grupos_programa": leer_grupos_programa("≤ 9; 9,5–10,5; ≥ 11")}
+    # programas N: se redondea como siempre (3,5 → N4), igual que sin agrupación
+    assert grupo_programa(3.5, naranja) == "N4–N5" == grupo_programa(round(3.5))
+    assert list(_grupos_de(pd.Series([3.4, 3.5, None]), naranja)) == list(_grupos_de(pd.Series([3.4, 3.5, None]), None))
+    # numéricos: el grupo que lo contiene o, entre dos grupos, el más cercano
+    assert [grupo_programa(v, limon) for v in (8.0, 9.2, 10.75, 10.9, 12.5)] == [
+        "≤ 9", "≤ 9", "9,5–10,5", "≥ 11", "≥ 11"]
+    assert numero_de_programa("11,5", limon) == 11.5 and numero_de_programa("N3", limon) is None
+    assert numero_de_programa("N3", naranja) == 3 and numero_de_programa("9", naranja) is None
+    assert numero_de_programa("N3") == 3

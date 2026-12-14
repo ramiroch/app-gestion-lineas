@@ -24,6 +24,7 @@ from core.turnos import fecha_produccion, turno_de
 from filtros import PLANTA_POR_DEFECTO, motor, plantas
 
 MINUTOS_REVISION = 10            # cada cuánto se revisan los turnos cerrados al usar la página
+TEXTO = "texto"                  # campo de texto libre
 COLORES = {"verde": "🟢", "rojo": "🔴", None: "⚪"}
 # Campos de cada lugar: (clave, etiqueta, formato o lista de opciones)
 CAMPOS = {
@@ -33,6 +34,16 @@ CAMPOS = {
     "emulsion": [("g", "g", "%.3f"), ("ml", "mL", "%.2f"), ("brix", "°Brix", "%.1f"), ("ph", "pH", "%.2f")],
     "operacion": [("programa", "Programa", PROGRAMAS), ("tph", "MTPH", "%.1f"),
                   ("caudal_fase_pesada", "Caudal fase pesada (m³/h)", "%.1f")],
+}
+# Laboratorio que manda el resultado (valor reportado, como SMNI): el aceite en lugar de g y mL, y el operador del eBOE
+CAMPOS_REPORTADO = {
+    "entrada": [("valor", "Aceite (kg/MT)", "%.2f"), ("peso_fruta_kg", "Peso fruta (kg)", "%.2f"),
+                ("n_frutos", "N.º frutos", "%d"), ("calidad", "Calidad", CALIDADES)],
+    "salida": [("valor", "Aceite (kg/MT)", "%.2f"), ("peso_fruta_kg", "Peso fruta (kg)", "%.2f"),
+               ("n_frutos", "N.º frutos", "%d"), ("rallado", "Rallado", RALLADOS)],
+    "emulsion": [("valor", "Aceite (%)", "%.2f"), ("brix", "°Brix", "%.1f"), ("ph", "pH", "%.2f")],
+    "operacion": [("programa", "Programa", PROGRAMAS), ("tph", "MTPH", "%.1f"),
+                  ("caudal_fase_pesada", "Caudal fase pesada (m³/h)", "%.1f"), ("operador", "Operador", TEXTO)],
 }
 TITULOS = {"entrada": "Entrada", "salida": "Salida", "emulsion": "Emulsión", "operacion": "Operación"}
 ANCHO = 5                         # columnas por fila (la fila más larga: la entrada)
@@ -55,7 +66,9 @@ def inicial(clave: str, valor) -> str:
 
 
 def campo(donde, clave: str, etiqueta: str, formato):
-    """Un campo numérico vacío o una lista de opciones (con "—" para vacío)."""
+    """Un campo numérico vacío, una lista de opciones (con "—" para vacío) o un texto (TEXTO)."""
+    if formato == TEXTO:
+        return donde.text_input(etiqueta, key=clave).strip() or None
     if isinstance(formato, tuple):
         return donde.selectbox(etiqueta, (None,) + formato, key=clave, format_func=lambda v: "—" if v is None else v)
     paso = 1 if formato == "%d" else None
@@ -139,7 +152,9 @@ hora = dos.time_input("Hora", key=inicial("carga_hora", defecto["fecha_hora"].ti
 procesos = dict(defecto["procesos"])
 proceso_id = tres.selectbox("Proceso", list(procesos), format_func=procesos.get,
                             key=inicial("carga_proceso", defecto["proceso_id"]))
-analista = cuatro.text_input("Analista", key=inicial("carga_analista", defecto["analista"] or ""))
+reportado = defecto["reportado"]               # el laboratorio manda el resultado: sin g, mL ni normalidad
+analista = cuatro.text_input("Analista (opcional)" if reportado else "Analista",
+                             key=inicial("carga_analista", defecto["analista"] or ""))
 fruta = cinco.text_input("Fruta", key=inicial("carga_fruta", defecto["fruta"] or ""))
 fecha_hora = datetime.combine(dia, hora)
 try:
@@ -148,13 +163,18 @@ try:
 except ValueError as error:
     st.error(str(error))
 
-uno, dos, tres, cuatro, _ = st.columns(5)
 normalidad = {}
-for donde, lugar, titulo in ((uno, "entrada", "N entrada"), (dos, "salida", "N salida"),
-                             (tres, "emulsion", "N emulsión")):
-    normalidad[lugar] = donde.number_input(titulo, format="%.4f", step=0.0001, min_value=0.0,
-                                           key=inicial(f"carga_n_{lugar}", defecto["normalidad"].get(lugar)))
-cuatro.metric("Blanco (de la planta)", "a definir" if planta.blanco_ml is None else f"{numero(planta.blanco_ml, 2)} mL")
+if reportado:
+    st.caption("El laboratorio de esta planta manda el resultado (aceite en fruta en kg/MT y en emulsión en %): se "
+               "carga el resultado, sin g, mL ni normalidad.")
+else:
+    uno, dos, tres, cuatro, _ = st.columns(5)
+    for donde, lugar, titulo in ((uno, "entrada", "N entrada"), (dos, "salida", "N salida"),
+                                 (tres, "emulsion", "N emulsión")):
+        normalidad[lugar] = donde.number_input(titulo, format="%.4f", step=0.0001, min_value=0.0,
+                                               key=inicial(f"carga_n_{lugar}", defecto["normalidad"].get(lugar)))
+    cuatro.metric("Blanco (de la planta)",
+                  "a definir" if planta.blanco_ml is None else f"{numero(planta.blanco_ml, 2)} mL")
 
 columnas = st.columns(len(defecto["eboes"]))
 en_marcha = [n for n, donde in zip(defecto["eboes"], columnas)
@@ -167,7 +187,9 @@ for numero_eboe in en_marcha:
     with st.container(border=True):
         st.markdown(f"**eBOE {numero_eboe}**")
         datos = {}
-        for lugar, campos in CAMPOS.items():
+        de_la_planta = CAMPOS_REPORTADO if reportado else CAMPOS
+        for lugar, campos in de_la_planta.items():
+            campos = [(c, e, tuple(defecto["programas"]) if c == "programa" else f) for c, e, f in campos]
             columnas = st.columns([1.2] + [1] * ANCHO)
             columnas[0].markdown(f"<div style='padding-top:2rem'>{TITULOS[lugar]}</div>", unsafe_allow_html=True)
             datos[lugar] = {clave: campo(columnas[i + 1], f"carga_{numero_eboe}_{lugar}_{clave}", etiqueta, formato)
@@ -175,7 +197,7 @@ for numero_eboe in en_marcha:
         eboes[numero_eboe] = datos
 
 ronda = {"fecha_hora": fecha_hora, "proceso_id": proceso_id, "analista": analista, "fruta": fruta or None,
-         "normalidad": normalidad, "eboes": eboes}
+         "normalidad": normalidad, "eboes": eboes, "reportado": reportado}
 
 # ---------------------------------------------------------------- resultados en vivo
 

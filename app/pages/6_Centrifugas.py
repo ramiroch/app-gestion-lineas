@@ -14,11 +14,12 @@ import streamlit as st
 from cartel import cartel_modo_prueba
 
 from core.analisis import filtrar
-from core.analisis_centrifugas import (A_DEFINIR, CALCULADO, NO_APLICA, ORDEN_EQUIPOS, PRIMARIA, PULIDORA, RECIRCULADO,
+from core.analisis_centrifugas import (A_DEFINIR, CALCULADO, NO_APLICA, PRIMARIA, PULIDORA, RECIRCULADO,
                                        SIN_DATOS, VARIABLES, agua_por_eboe, con_motivo, filtrar_centrifugas, motivos,
                                        para_revisar, perdida_descarga_mensual, perdida_pesada_por_destino,
                                        primarias_por_turno, relacion_boe, resumen_por_temporada, resumen_temporadas,
-                                       caudal_nominal_primaria, valores_por_variable)
+                                       caudal_nominal_primaria, comparar_primarias, orden_equipos,
+                                       valores_por_variable)
 from core.condiciones_primaria import (VARIABLES as VARIABLES_CONDICION, cp_liviana_por_muestreo, datos_primarias,
                                        frase_nominal, frase_pendiente, hasta_nominal, pendiente, por_cuantiles,
                                        por_rango_caudal)
@@ -39,7 +40,6 @@ DECIMALES = {"aceite_emulsion": 2, "aceite_liviana": 0, "aceite_pesada": 3, "ace
              "perdida_descarga": 3, "perdida_pesada": 2}
 ESTADOS_PESADA = {CALCULADO: "canal (pérdida)", RECIRCULADO: RECIRCULADO}     # cómo se muestra cada estado
 APARTE = {"t_descarga": PULIDORA}    # la pulidora descarga cada 30–60 min: aplastaría a las demás en el mismo gráfico
-COLORES_EQUIPOS = {equipo: color_equipo(equipo, ORDEN_EQUIPOS) for equipo in ORDEN_EQUIPOS}
 
 
 def con_coma(df: pd.DataFrame, decimales: int = 1, **por_columna):
@@ -108,7 +108,7 @@ def boxplot_variable(registro: Descargas, valores: pd.DataFrame, variable: str, 
         opciones = {"bandas": banda, "nombre_banda": f"Referencia ({fuente})" if fuente else "Referencia"}
         if color_banda:
             opciones["color_banda"] = color_banda
-        registro.grafico(boxplot_por_equipo(parte, f"{nombre} ({unidad})", unidad, ORDEN_EQUIPOS, DECIMALES[variable],
+        registro.grafico(boxplot_por_equipo(parte, f"{nombre} ({unidad})", unidad, ORDEN, DECIMALES[variable],
                                             **opciones), titulo)
     resumen = resumen_por_temporada(valores[valores["variable"] == variable], rangos)
     avisar_pocos(resumen)
@@ -222,6 +222,38 @@ def pestana_fases(registro: Descargas) -> None:
     valores = valores_por_variable(muestras_f, balance_f, incluir_copiadas=incluir)
     for variable in FASES:
         boxplot_variable(registro, valores, variable)
+
+
+def pestana_primarias(registro: Descargas) -> None:
+    st.caption("Las primarias entre sí, por temporada: mediana (Q1–Q3) de cada una y diferencia contra la primera, con "
+               "la prueba de Mann-Whitney. Sin las muestras copiadas ni las de una primaria no identificada (esas sí "
+               "entran en el total de la primaria, en Resumen). Eficiencia y pérdida en descarga del balance de cada "
+               "muestreo.")
+    mismos = st.checkbox("Solo los meses en que anduvieron las dos", value=True, key="centrifugas_mismos_meses",
+                         help="Una primaria de respaldo anda en otras semanas (otra fruta, otra época): con la casilla "
+                              "se comparan solo los meses con datos de las dos.")
+    tabla = comparar_primarias(valores_por_variable(muestras_f, balance_f), ORDEN, mismos_meses=mismos)
+    if tabla.empty:
+        st.info("No hay temporadas con dos primarias con estos filtros.")
+        return
+    for temporada in sorted(tabla["temporada"].unique(), reverse=True):
+        de_temporada = tabla[tabla["temporada"] == temporada]
+        st.markdown(f"#### Temporada {temporada}")
+        if mismos:
+            st.caption(f"Meses con las dos primarias: {de_temporada['meses'].iloc[0]}.")
+        vista = pd.DataFrame({
+            "Variable": [f"{n} ({u})" for n, u in zip(de_temporada["nombre"], de_temporada["unidad"])],
+            "Equipo": de_temporada["equipo"],
+            "N": de_temporada["n"].map(lambda v: numero(v, 0) + (" ⚠️" if v < 3 else "")),
+            "Mediana": [numero(m, DECIMALES[v]) for m, v in zip(de_temporada["mediana"], de_temporada["variable"])],
+            "Q1–Q3": [f"{numero(a, DECIMALES[v])} a {numero(b, DECIMALES[v])}" if pd.notna(a) else "—"
+                      for a, b, v in zip(de_temporada["q1"], de_temporada["q3"], de_temporada["variable"])],
+            "Diferencia": [con_signo(d, DECIMALES[v]) if pd.notna(d) else "—"
+                           for d, v in zip(de_temporada["diferencia"], de_temporada["variable"])],
+            "p": de_temporada["p"].map(lambda p: texto_p(p) if pd.notna(p) else "—")})
+        registro.tabla(vista, f"Primarias {temporada}")
+        if (de_temporada["n"] < 3).any():
+            st.warning("N < 3 en alguna variable: esa comparación no es representativa.")
 
 
 def pestana_operacion(registro: Descargas) -> None:
@@ -400,7 +432,7 @@ def pestana_revisar(registro: Descargas) -> None:
         return
     izquierda, derecha = st.columns(2)
     elegidos = izquierda.multiselect("Motivo", motivos(revisar), key="centrifugas_motivos")
-    equipos = derecha.multiselect("Equipo", sorted(revisar["equipo"].unique(), key=ORDEN_EQUIPOS.index),
+    equipos = derecha.multiselect("Equipo", sorted(revisar["equipo"].unique(), key=ORDEN.index),
                                   key="centrifugas_equipos_revisar")
     vista = con_motivo(revisar, elegidos)
     if equipos:
@@ -430,6 +462,8 @@ if muestras.empty:
     st.info("No hay muestras de centrífugas de esta planta. Cargalas con: python -m core.importar_centrifugas")
     st.stop()
 muestras_f, balance_f = filtrar_centrifugas(muestras, filtros), filtrar_centrifugas(balance, filtros)
+ORDEN = orden_equipos(muestras)                     # orden y color fijos por equipo (por su código)
+COLORES_EQUIPOS = {equipo: color_equipo(equipo, ORDEN) for equipo in ORDEN}
 rangos = rangos_centrifugas_planta(planta_id)
 umbral = umbral_paralelo_planta(planta_id)
 turnos = primarias_por_turno(muestras_f, umbral) if umbral else primarias_por_turno(muestras_f.iloc[0:0], 0)
@@ -444,6 +478,7 @@ PESTANAS = {
     "Resumen": pestana_resumen,
     "Retorno de FP y BOE": pestana_agua,
     "Fases": pestana_fases,
+    "Primarias": pestana_primarias,
     "Operación vs referencias": pestana_operacion,
     "Pérdidas": pestana_perdidas,
     "Condiciones de eficiencia": pestana_condiciones,

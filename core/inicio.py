@@ -149,7 +149,8 @@ def periodo_por_defecto(sesion, planta: Planta, hoy: date) -> tuple[date, date] 
 
 def temporadas_con_datos(sesion, planta: Planta) -> dict[int, tuple[date, date]]:
     """{temporada: (primer, último día de producción con análisis Scott o muestras de centrífugas)}, en orden. La
-    temporada es la del proceso del dato; una muestra de centrífuga sin proceso cuenta en el año de su fecha."""
+    temporada es la del proceso del dato; una muestra de centrífuga sin proceso cuenta en el año de su fecha. Sin los
+    procesos fuera de las comparaciones (Proceso.en_comparaciones = no: la fruta de verano de SMNI, sin botón)."""
     equipos = _equipos(sesion, planta.id)
     momentos = {}
 
@@ -160,12 +161,14 @@ def temporadas_con_datos(sesion, planta: Planta) -> dict[int, tuple[date, date]]
     for temporada, primero, ultimo in sesion.execute(
             select(Proceso.temporada, func.min(AnalisisScott.fecha_hora), func.max(AnalisisScott.fecha_hora))
             .join(AnalisisScott.proceso).join(AnalisisScott.punto_muestreo)
-            .where(PuntoMuestreo.equipo_id.in_(equipos)).group_by(Proceso.temporada)):
+            .where(PuntoMuestreo.equipo_id.in_(equipos), Proceso.en_comparaciones.is_not(False))
+            .group_by(Proceso.temporada)):
         sumar(temporada, primero, ultimo)
     for temporada, primero, ultimo in sesion.execute(
             select(Proceso.temporada, func.min(MuestraCentrifuga.fecha_hora), func.max(MuestraCentrifuga.fecha_hora))
             .join(Proceso, MuestraCentrifuga.proceso_id == Proceso.id)
-            .where(MuestraCentrifuga.equipo_id.in_(equipos)).group_by(Proceso.temporada)):
+            .where(MuestraCentrifuga.equipo_id.in_(equipos), Proceso.en_comparaciones.is_not(False))
+            .group_by(Proceso.temporada)):
         sumar(temporada, primero, ultimo)
     for momento in sesion.scalars(select(MuestraCentrifuga.fecha_hora).where(
             MuestraCentrifuga.equipo_id.in_(equipos), MuestraCentrifuga.proceso_id.is_(None))):

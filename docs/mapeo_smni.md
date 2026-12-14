@@ -139,7 +139,31 @@ No se usan: Hoja4, Oil per hour, Sheet3 y las tablas dinámicas.
 
 ## 8. Qué aplica en la app
 
-No aplican (se ocultan con un aviso, `core/aplicabilidad.py`): flowsheet (no hay imagen), fase pesada calculada y
-volatilización (faltan los parámetros del balance), °Brix de la emulsión, análisis por químico y químico × operador (no
-se registra el analista), brecha del turno T (dos turnos), segunda primaria en paralelo y retorno de FP por eBOE (sin
-umbral), vistas de titulación (no hay crudos), PLC y jugo concentrado.
+Un único punto decide qué aplica, por los datos de la planta (`core/aplicabilidad.py`); las páginas muestran el motivo.
+
+| Página o vista | SMNI |
+|---|---|
+| Inicio | Tarjetas, botones 2025 y 2026 (sin el verano) y "Horas sin procesar" con el detalle por motivo. Sin jugo concentrado ni flowsheet. |
+| Análisis › Período | Más "Paradas de planta": horas por motivo y mes, y eficiencia eBOE y de proceso por día con bandas grises en los días con parada. |
+| Análisis › Programa y MTPH | Programas numéricos (6 a 12,5) por su valor; sin PLC, solo lo anotado. |
+| Análisis › Factores | Con los grupos de programa de la planta; sin fuente PLC ni balance aceite–jugo (no hay jugo). La comparación justa usa MTPH ≤ 10 / 10–12 / > 12 (fijos). |
+| Control, Alertas | Sí (límites y alertas: etapa 7). En el detalle de una alerta, "Parada ese día". |
+| Laboratorio | No aplica (el laboratorio manda el resultado, sin g, mL ni normalidad). |
+| Operación (PLC) | No aplica (no hay PLC). |
+| Centrífugas | Sí; pestaña Primarias: GEA 750 contra Alfa Laval 450 por temporada. Sin retorno de FP por eBOE (sin umbral de paralelo). Condiciones de eficiencia: falta el caudal nominal ("Caudal de emulsión") de la GEA 750. |
+| Sistema › Efectos principales, Umbral de MTPH | Sí, con los grupos y cortes de la planta y la fase pesada específica (sin el balance). |
+| Sistema › Volatilización y Fase pesada | No (faltan los parámetros del balance). |
+| Sistema › Emulsión | Sin zonas °Brix–pH (no se mide el °Brix); dilución sí. |
+| Sistema › Muestreo, Antes/después | Sí. |
+| Sistema › Paradas | Sí (solo plantas con paradas). |
+| Sistema › Equipos de trabajo | Oculta (`mostrar_personas` = no). |
+| Carga Scott | Con valor reportado: el resultado y el operador del eBOE, sin g, mL, normalidad ni analista. |
+| Datos | Corrige el resultado reportado. |
+
+### Paradas y eficiencia (Sistema › Paradas, 2026, meses con paradas)
+
+La hoja DT no trae la hora: el turno de la parada se infiere del hueco más largo entre muestras del laboratorio
+del día. CIP general: 23 en el turno M, 3 en el N, 1 sin identificar; limpieza de centrífugas: 8 M y 17 sin
+identificar (1–2 h no se distinguen del muestreo). Eficiencia de proceso, mediana: turno del CIP 72,7 % contra
+84,9 % de los turnos sin parada (−12,2 puntos, p < 0,001); turno siguiente 84,7 % (igual). Por día: día del CIP
+78,9 % contra 85,0 %. La eficiencia eBOE no cambia (87,8 contra 86,9 %).

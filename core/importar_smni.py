@@ -647,25 +647,26 @@ def _cargar_bloque(b: dict, hoja: str, archivo: str, temporada: int, equipos: di
     """Carga las muestras de un bloque. False si se rechaza (primaria sin equipo y sin uno asumible)."""
     momento, proceso = b["fecha_hora"], _proceso(cargador, temporada, b["fecha_hora"])
     emulsion = b["primaria"].get("emulsion", {})
-    marcas = [f"fecha: {b['nota_fecha']}" if b["nota_fecha"] else None]
+    marcas = [f"fecha: {b['nota_fecha']}" if b["nota_fecha"] else None]      # de todas las muestras del bloque
+    de_primaria = []                                 # solo de las muestras de la primaria (qué equipo era)
     texto_equipo = emulsion.get("equipo")
     codigo = codigo_primaria(texto_equipo)
     if codigo and "449" in str(texto_equipo):
-        marcas.append(f'equipo "{texto_equipo}" tomado como Alfa Laval 450')
+        de_primaria.append(f'equipo "{texto_equipo}" tomado como Alfa Laval 450')
     primaria_con_datos = any(not _vacio(d.get(c)) for d in b["primaria"].values() for c in ("aceite", "caudal"))
     if codigo is None and primaria_con_datos and b.get("equipo_anterior"):
         codigo = b["equipo_anterior"]
-        marcas.append(f"primaria no indicada, se toma la del bloque anterior del día ({equipos[codigo].nombre})")
+        de_primaria.append(f"primaria no indicada, se toma la del bloque anterior del día ({equipos[codigo].nombre})")
     elif codigo is None and primaria_con_datos:
         codigo = asumidos.get((momento.year, momento.month))
         if codigo is None:
             codigo = PRIMARIA_PRINCIPAL
-            marcas.append(REVISAR_PRIMARIA_NO_IDENTIFICADA)
+            de_primaria.append(REVISAR_PRIMARIA_NO_IDENTIFICADA)
             reporte.agregar(hoja, b["fila"], "aviso", "Primaria no indicada y ese mes se usaron las dos: se carga en la "
                                                       "GEA 750 para el total de las primarias, fuera de las comparaciones "
                                                       "entre equipos.")
         else:
-            marcas.append(f"primaria no indicada, asumida {equipos[codigo].nombre} (la única de ese mes)")
+            de_primaria.append(f"primaria no indicada, asumida {equipos[codigo].nombre} (la única de ese mes)")
     notas = []
 
     def num(datos, clave):
@@ -678,8 +679,9 @@ def _cargar_bloque(b: dict, hoja: str, archivo: str, temporada: int, equipos: di
     def guardar(codigo_equipo, fase, campos, fila):
         equipo = equipos[codigo_equipo]
         clave = (equipo.id, momento, fase)
+        propias = de_primaria if codigo_equipo != PULIDORA else []
         campos = {"equipo_id": equipo.id, "fecha_hora": momento, "fase": fase, "proceso_id": proceso.id, "fruta": FRUTA,
-                  "analista": None, "cargado_por": CARGADO_POR, "revisar": unir_motivos(*marcas),
+                  "analista": None, "cargado_por": CARGADO_POR, "revisar": unir_motivos(*marcas, *propias),
                   "origen": texto_origen(archivo, hoja, fila), **campos}
         try:
             nueva = MuestraCentrifuga(**campos)

@@ -78,7 +78,7 @@ def leer_cortes_mtph(texto: str) -> list[float]:
     return cortes
 
 
-def _valor_programa(texto: str) -> tuple[str, float]:
+def leer_programa(texto: str) -> tuple[str, float]:
     """"N3" → ("N", 3); "9,5" → ("número", 9.5)."""
     texto = texto.strip()
     if texto[:1].upper() == "N":
@@ -97,13 +97,13 @@ def leer_grupos_programa(texto: str) -> list[dict]:
     grupos = []
     for parte in [p.strip() for p in str(texto or "").split(";") if p.strip()]:
         if parte[0] in "≤≥":
-            tipo, valor = _valor_programa(parte[1:])
+            tipo, valor = leer_programa(parte[1:])
             desde, hasta = (-math.inf, valor) if parte[0] == "≤" else (valor, math.inf)
         else:
             extremos = re.split(r"\s*[–-]\s*", parte)
             if len(extremos) != 2:
                 raise ValueError(f'Grupo de programa "{parte}" no válido: usá "a–b", "≤ a" o "≥ a".')
-            (tipo, desde), (tipo_hasta, hasta) = (_valor_programa(e) for e in extremos)
+            (tipo, desde), (tipo_hasta, hasta) = (leer_programa(e) for e in extremos)
             if tipo != tipo_hasta or hasta < desde:
                 raise ValueError(f'Grupo de programa "{parte}" no válido.')
         grupos.append({"etiqueta": parte, "tipo": tipo, "desde": desde, "hasta": hasta})
@@ -114,6 +114,70 @@ def leer_grupos_programa(texto: str) -> list[dict]:
     if any(b["desde"] <= a["hasta"] for a, b in zip(grupos, grupos[1:])):
         raise ValueError(f"Los grupos de programa se pisan o no van de menor a mayor (dice {texto}).")
     return grupos
+
+
+def _texto_numero(valor: float) -> str:
+    """11.0 → "11"; 9.5 → "9,5" (coma decimal, sin ceros de más)."""
+    return f"{valor:g}".replace(".", ",")
+
+
+def etiquetas_mtph(cortes: list[float]) -> list[str]:
+    """[11, 13, 15] → ["≤ 11", "11–13", "13–15", "> 15"]: un rango por tramo; cada uno incluye su límite superior."""
+    textos = [_texto_numero(c) for c in cortes]
+    return [f"≤ {textos[0]}"] + [f"{a}–{b}" for a, b in zip(textos, textos[1:])] + [f"> {textos[-1]}"]
+
+
+def rango_mtph_de(mtph, cortes: list[float]) -> str | None:
+    """Rango de MTPH (etiquetas_mtph) de un valor; None si falta. Cada rango incluye su límite superior (12 con
+    cortes 11, 12 va en "11–12")."""
+    try:
+        valor = float(mtph)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(valor):
+        return None
+    etiquetas = etiquetas_mtph(cortes)
+    return next((e for e, c in zip(etiquetas, cortes) if valor <= c), etiquetas[-1])
+
+
+def grupo_de_programa(programa, grupos: list[dict]) -> str | None:
+    """Grupo (etiqueta de leer_grupos_programa) de un programa anotado: "N4" con grupos N, "11,5" con grupos
+    numéricos. None si falta, si es de otro tipo (un programa numérico de prueba en una planta de programas N: nunca se
+    convierten) o si no cae en ningún grupo."""
+    if programa is None or (isinstance(programa, float) and math.isnan(programa)) or not str(programa).strip():
+        return None
+    try:
+        tipo, valor = leer_programa(str(programa))
+    except ValueError:
+        return None
+    return next((g["etiqueta"] for g in grupos if g["tipo"] == tipo and g["desde"] <= valor <= g["hasta"]), None)
+
+
+def clave_de_rango(etiqueta: str) -> tuple:
+    """Clave para ordenar etiquetas de rangos por su valor: "≤ 9" < "9,5–10,5" < "≥ 11"; "≤ 11" < "11–12" < "> 14";
+    "N0–N3" < "N4–N5". Lo que no se puede leer va al final, en orden alfabético."""
+    texto = str(etiqueta).strip()
+    lado = 1
+    if texto[:1] in "≤<":
+        lado, texto = 0, texto[1:]
+    elif texto[:1] in "≥>":
+        lado, texto = 2, texto[1:]
+    primero = re.split(r"\s*[–-]\s*", texto.strip())[0]
+    try:
+        return (0, leer_programa(primero)[1], lado, "")
+    except ValueError:
+        return (1, 0.0, 0, str(etiqueta))
+
+
+def agrupacion_planta(planta: Planta) -> dict:
+    """{"grupos_programa": leer_grupos_programa(...), "cortes_mtph": leer_cortes_mtph(...)} de la planta, para los
+    modelos (core.efectos, core.personas). Error claro (ParametrosIncompletos) si falta alguno o está mal escrito."""
+    valores = validar_parametros(planta, ["grupos_programa", "cortes_mtph"])
+    try:
+        return {"grupos_programa": leer_grupos_programa(valores["grupos_programa"]),
+                "cortes_mtph": leer_cortes_mtph(valores["cortes_mtph"])}
+    except ValueError as error:
+        raise ParametrosIncompletos(f'La planta "{planta.nombre}": {error}') from None
 
 
 def parametros_planta(sesion: Session, planta_id: int, requeridos: list[str] | None = None) -> dict:

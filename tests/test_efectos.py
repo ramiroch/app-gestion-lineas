@@ -227,3 +227,20 @@ def test_cortes_repetidos_no_rompen():
                           "temporada": [2026] * 6, "eboe": [1, 2, 3, 1, 2, 3]})
     datos = preparar_datos(tabla)
     assert datos["calibre"].isna().all() and datos["aceite_rango"].notna().all()
+
+
+def test_factores_con_los_grupos_y_cortes_de_la_planta():
+    from core.efectos import _categorias, orden_de_niveles
+    from core.parametros import leer_grupos_programa
+    agrupacion = {"grupos_programa": leer_grupos_programa("≤ 9; 9,5–10,5; ≥ 11"), "cortes_mtph": [11, 13, 15]}
+    datos = pd.DataFrame({"programa": ["8", "10", "11,5", "N3"], "tph": [10.0, 12.0, 14.0, 16.0],
+                          "fp_especifica": [0.5] * 4, "aceite_fruta": [5.0, 5.1, 5.2, 5.3],
+                          "frutos_10kg": [60.0] * 4, "fecha_produccion": pd.to_datetime(["2026-05-01"] * 4),
+                          "turno": ["M", "N", "M", "N"], "temporada": [2026] * 4})
+    con = _categorias(datos, agrupacion)
+    assert [None if pd.isna(g) else g for g in con["programa_grupo"]] == ["≤ 9", "9,5–10,5", "≥ 11", None]
+    assert list(con["mtph_rango"]) == ["≤ 11", "11–13", "13–15", "> 15"]
+    assert orden_de_niveles("programa_grupo", ["≥ 11", "≤ 9", "9,5–10,5"]) == ["≤ 9", "9,5–10,5", "≥ 11"]
+    assert orden_de_niveles("mtph_rango", ["> 14", "11–12", "≤ 11"]) == ["≤ 11", "11–12", "> 14"]
+    sin = _categorias(datos)                                       # sin agrupación: los de LEDESMA
+    assert [None if pd.isna(g) else g for g in sin["programa_grupo"]] == [None, None, None, "N0–N3"]
