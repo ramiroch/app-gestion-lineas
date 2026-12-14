@@ -70,6 +70,9 @@ COLUMNAS_MUESTRAS = ["id", "codigo", "equipo", "tipo", "volumen_descarga_l", "de
                      "solidos_pct", "solidos_marca", "solidos_texto", "cp_liviana_bar", "cp_liviana_marca",
                      "cp_pesada_bar", "t_descarga_s", "revisar", "copiada", "fecha_original", "origen"]
 ORDEN_EQUIPOS = ["ESE 230 (1)", "ESE 230 (2)", "ESB 130", "MSD 50", "OSD 60"]   # colores fijos por equipo
+# Muestreo de una primaria que la planilla no identifica (y no se puede asumir): se carga en la primaria principal para
+# los totales de las primarias, pero no entra en las comparaciones entre equipos (como una copiada; etapa 6 de SMNI).
+REVISAR_PRIMARIA_NO_IDENTIFICADA = "primaria no identificada (fuera de las comparaciones entre equipos)"
 NOMBRES_FASE = {"emulsion": "Emulsión", "fase_liviana": "Fase liviana", "fase_pesada": "Fase pesada",
                 "descarga": "Descarga"}
 

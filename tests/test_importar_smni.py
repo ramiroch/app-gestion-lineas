@@ -267,3 +267,59 @@ def test_importar_centrifugas(sesion, planta, tmp_path):  # noqa: F811
     comparacion = comparar_referencias(reporte.referencias, balance).set_index("fecha_hora")
     fila = comparacion.loc[datetime(2026, 5, 3, 8)]
     assert fila["eficiencia_planilla"] == 85 and 90 < fila["eficiencia_app"] < 100 and fila["temporada"] == 2026
+
+
+def test_importar_yields_y_dt(sesion, planta, tmp_path):  # noqa: F811
+    from openpyxl import load_workbook
+    from core.importar_smni import minutos_de
+    from core.models import ParadaPlanta, RegistroProduccion, Turno
+    sesion.query(Turno).filter(Turno.planta_id == planta.id).delete()
+    sesion.add_all([Turno(planta_id=planta.id, nombre="M", hora_inicio=time(6, 0), hora_fin=time(17, 59)),
+                    Turno(planta_id=planta.id, nombre="N", hora_inicio=time(18, 0), hora_fin=time(5, 59))])
+    planta.hora_inicio_dia = time(6, 0)
+    sesion.commit()
+    ruta = _planilla(tmp_path / "smni.xlsx", [], [])
+    libro = load_workbook(ruta)
+    yields = libro.create_sheet("Yields")
+    yields.append(["Date", "Shift", "Net Procceed Fruit", "MTPH", "Oil Content", "Oil produced", "Organic Waste",
+                   "Oil Yield", "Efficiency", "BOE Efficiency", "CIP"])
+    yields.append([datetime(2026, 5, 3), "Morning", 120.5, 22, 5.4, 540, 0, 4.48, 0.83, 0.87])
+    yields.append([datetime(2026, 5, 3), "Night", 100, 20, 5.3, 450, 0, 4.5, 0.85, None])
+    yields.append([datetime(2026, 5, 4), "No Production"])
+    yields.append([datetime(2026, 5, 5)])                                       # sin turno
+    dt = libro.create_sheet("DT")
+    dt.append(["Date", "Downtime", "CIP"])
+    dt.append([datetime(2026, 5, 3), time(2, 48), "YES"])
+    dt.append([datetime(2026, 5, 4), time(1, 30), "CENTRIFUGE"])
+    dt.append([datetime(2026, 5, 5), time(0, 0), "END SEASON"])
+    dt.append([datetime(2026, 5, 6), time(3, 0), None])
+    dt.append([datetime(2026, 5, 7), None, None])                                # sin dato
+    libro.save(ruta)
+    resumen, reporte, cuentas = importar_smni(sesion, ruta, planta=planta.nombre)
+    assert cuentas["Yields"] == {"Morning": 1, "Night": 1, "No Production": 1, "sin turno": 1}
+    registros = sesion.scalars(select(RegistroProduccion)).all()
+    assert sorted((r.turno.nombre, r.fruta_t, r.aceite_envasado_kg, r.estado) for r in registros) == [
+        ("M", 120.5, 540, "aprobado"), ("N", 100, 450, "aprobado")]
+    assert reporte.referencias_yields[0]["eficiencia_planilla"] == 0.83
+    paradas = {p.fecha_produccion.day: p for p in sesion.scalars(select(ParadaPlanta))}
+    assert set(paradas) == {3, 4, 5, 6} and paradas[3].minutos == 168 and paradas[3].motivo == "CIP general"
+    assert paradas[4].motivo == "limpieza de centrífugas" and paradas[5].minutos == 0 and paradas[6].motivo is None
+    assert paradas[3].texto_motivo == "YES" and minutos_de("02:48") == 168 and minutos_de(None) is None
+    otra = importar_smni(sesion, ruta, planta=planta.nombre)[0]                    # se puede correr de nuevo
+    assert otra["ParadaPlanta"] == {"creados": 0, "actualizados": 4, "sin_cambios": 0, "con_diferencias": 0}
+
+
+def test_comparar_yields_mediana_de_la_planilla_contra_la_app(monkeypatch):
+    import pandas as pd
+    import core.volatilizacion
+    from core.importar_smni import comparar_yields
+    assert comparar_yields([], None, None, None).empty
+    app = pd.DataFrame({"fecha_produccion": pd.to_datetime(["2026-05-03"]), "temporada": [2026], "rendimiento": [4.4],
+                        "eficiencia_proceso": [82.0], "eficiencia_eboe": [87.0], "fruta_t": [220.0]})
+    monkeypatch.setattr(core.volatilizacion, "eficiencias_por_dia", lambda *_: app)
+    refs = [{"fecha_produccion": date(2026, 5, 3), "rendimiento_planilla": r, "eficiencia_planilla": e,
+             "eficiencia_boe_planilla": 0.87, "fruta_t": 110.0} for r, e in ((4.4, 0.82), (4.6, 0.86))]
+    tabla = comparar_yields(refs, None, None, None)
+    fila = tabla.iloc[0]
+    assert fila.eficiencia_planilla == pytest.approx(84.0) and fila.rendimiento_planilla == pytest.approx(4.5)
+    assert fila.fruta_planilla == 220.0 and fila.eficiencia_app == 82.0 and fila.eficiencia_boe_planilla == 87.0

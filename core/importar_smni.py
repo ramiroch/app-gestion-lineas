@@ -37,11 +37,13 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from core.analisis import FUERA_DE_LOS_CALCULOS
+from core.analisis_centrifugas import REVISAR_PRIMARIA_NO_IDENTIFICADA
 from core.crear_base import crear_tablas
 from core.db import crear_motor, crear_sesion
 from core.cambios import claves_protegidas
 from core.importar_ledesma import TABLA_CAMBIO, Reporte, _Cargador, normalizar_texto
-from core.models import AnalisisScott, LecturaOperacion, MuestraCentrifuga, Planta, texto_origen
+from core.models import (AnalisisScott, LecturaOperacion, MuestraCentrifuga, ParadaPlanta, Planta, RegistroProduccion,
+                         texto_origen)
 
 CARPETA_DATOS = Path(__file__).resolve().parent.parent / "data"
 RUTA_EXCEL = CARPETA_DATOS / "historico" / "Oil Extraction Control - Production 1 (actualizado).xlsx"
@@ -52,6 +54,12 @@ FRUTA = "Limón"
 HOJAS_LABORATORIO = {"BOE": 2025, "BOE 2026": 2026}       # hoja → temporada
 HOJAS_CENTRIFUGAS = {"Oil Centrifuge": 2025, "Oil Centrifuge 2026": 2026}
 RUTA_REFERENCIAS = CARPETA_DATOS / "referencias_centrifugas_smni.csv"
+RUTA_REFERENCIAS_YIELDS = CARPETA_DATOS / "referencias_yields_smni.csv"
+TURNOS_YIELDS = {"Morning": "M", "Night": "N"}          # "No Production" se cuenta y no se carga
+SIN_PRODUCCION = "No Production"
+# Columna CIP de la hoja DT → motivo de la parada (models.MOTIVOS_PARADA).
+MOTIVOS_DT = {"YES": "CIP general", "CENTRIFUGE": "limpieza de centrífugas", "END SEASON": "fin de temporada",
+              "NO": "sin CIP"}
 # Filas de un muestreo de centrífuga (columna Stream) → fase; a la derecha, el bloque de la pulidora.
 FASES_PRIMARIA = {"Emulsion": "emulsion", "Light phase": "fase_liviana", "Heavy phase": "fase_pesada",
                   "Discharge": "descarga"}
@@ -59,6 +67,7 @@ FASES_PULIDORA = {"Feed": "emulsion", "Oil": "fase_liviana", "Heavy phase": "fas
 # Texto de "Primary centrifuge" → código del equipo (en minúsculas y sin espacios); "449" es un error de tipeo.
 PRIMARIAS = {"gea750": "SMN-CEN-01", "alfalaval450": "SMN-CEN-02", "alfalaval449": "SMN-CEN-02"}
 PULIDORA = "SMN-PUL-01"
+PRIMARIA_PRINCIPAL = "SMN-CEN-01"      # la GEA 750: lleva los muestreos de primaria no identificada (para los totales)
 # Encabezado de las hojas de centrífugas → nombre interno (primaria, a la izquierda del segundo "Stream").
 COLUMNAS_CENTRIFUGA = {"date": "fecha", "time": "hora", "operator": "operador", "stream": "fase",
                        "primary centrifuge": "equipo", "inlet flow [l/h]": "caudal", "oil content [%]": "aceite",
@@ -485,9 +494,10 @@ def borrar_importados(sesion: Session, planta: Planta) -> int:
     borrados = 0
     for modelo, columna, ids in ((AnalisisScott, AnalisisScott.punto_muestreo_id, puntos),
                                  (LecturaOperacion, LecturaOperacion.equipo_id, equipos),
-                                 (MuestraCentrifuga, MuestraCentrifuga.equipo_id, equipos)):
+                                 (MuestraCentrifuga, MuestraCentrifuga.equipo_id, equipos),
+                                 (ParadaPlanta, ParadaPlanta.planta_id, [planta.id])):
         candidatos = sesion.scalars(select(modelo).where(columna.in_(ids), modelo.cargado_por == CARGADO_POR)).all()
-        quedan = [r.id for r in candidatos if (getattr(r, columna.key), r.fecha_hora) not in protegidas]
+        quedan = [r.id for r in candidatos if (getattr(r, columna.key), getattr(r, "fecha_hora", None)) not in protegidas]
         if quedan:
             sesion.execute(delete(modelo).where(modelo.id.in_(quedan)))
             borrados += len(quedan)
@@ -649,8 +659,11 @@ def _cargar_bloque(b: dict, hoja: str, archivo: str, temporada: int, equipos: di
     elif codigo is None and primaria_con_datos:
         codigo = asumidos.get((momento.year, momento.month))
         if codigo is None:
-            reporte.agregar(hoja, b["fila"], "rechazada", "Primaria no indicada y ese mes se usó más de una (o "
-                                                          "ninguna): no se carga la primaria del bloque.")
+            codigo = PRIMARIA_PRINCIPAL
+            marcas.append(REVISAR_PRIMARIA_NO_IDENTIFICADA)
+            reporte.agregar(hoja, b["fila"], "aviso", "Primaria no indicada y ese mes se usaron las dos: se carga en la "
+                                                      "GEA 750 para el total de las primarias, fuera de las comparaciones "
+                                                      "entre equipos.")
         else:
             marcas.append(f"primaria no indicada, asumida {equipos[codigo].nombre} (la única de ese mes)")
     notas = []
@@ -740,6 +753,152 @@ def comparar_referencias(referencias: list[dict], balance) -> "pd.DataFrame":
     return tabla
 
 
+# ---------------------------------------------------------------- producción (Yields) y paradas (DT)
+
+def _filas_con_encabezado(hoja, primera: str) -> list[tuple[int, dict]]:
+    """[(fila del Excel, {encabezado: valor})] de una hoja con el encabezado en la primera fila que empieza con
+    `primera` (por ejemplo "Date")."""
+    filas = hoja.iter_rows(values_only=True)
+    for numero_fila, fila in enumerate(filas, start=1):
+        if fila and str(fila[0] or "").strip() == primera:
+            encabezado = [str(c).strip() if c is not None else "" for c in fila]
+            break
+    else:
+        raise ValueError(f'La hoja "{hoja.title}" no tiene el encabezado ({primera} …).')
+    return [(numero_fila + k, dict(zip(encabezado, f))) for k, f in enumerate(filas, start=1)]
+
+
+def importar_yields(libro, archivo: str, planta: Planta, cargador: _Cargador, reporte: Reporte) -> tuple[dict, list]:
+    """Hoja Yields → RegistroProduccion (aprobado, origen importación): fecha = día de producción, Morning = M,
+    Night = N, "Net Procceed Fruit" → fruta_t (t) y "Oil produced" → aceite_envasado_kg. "No Production" y las filas sin
+    turno se cuentan y no se cargan. MTPH, aceite en fruta, rendimiento, eficiencia y "BOE Efficiency" de la planilla no
+    se guardan (la app los calcula): van a las referencias. Devuelve ({turno de la planilla: filas}, referencias)."""
+    if "Yields" not in libro.sheetnames:
+        return {}, []
+    turnos = {t.nombre: t for t in planta.turnos}
+    cuentas, referencias = {}, []
+    for fila, datos in _filas_con_encabezado(libro["Yields"], "Date"):
+        fecha, turno_texto = datos.get("Date"), _texto(datos.get("Shift"))
+        if not isinstance(fecha, datetime):
+            continue
+        cuentas[turno_texto or "sin turno"] = cuentas.get(turno_texto or "sin turno", 0) + 1
+        if turno_texto not in TURNOS_YIELDS:
+            continue
+        turno = turnos.get(TURNOS_YIELDS[turno_texto])
+        if turno is None:
+            raise ValueError(f'La planta no tiene el turno "{TURNOS_YIELDS[turno_texto]}" (hoja Turno de los maestros).')
+        try:
+            fruta, aceite = numero(datos.get("Net Procceed Fruit")), numero(datos.get("Oil produced"))
+        except ErrorFila as error:
+            reporte.agregar("Yields", fila, "rechazada", str(error))
+            continue
+        proceso = _proceso(cargador, fecha.year, fecha)
+        campos = {"planta_id": planta.id, "fecha_produccion": fecha.date(), "turno_id": turno.id, "proceso_id": proceso.id,
+                  "fruta_t": fruta, "aceite_envasado_kg": aceite, "estado": "aprobado", "origen_carga": "importación",
+                  "cargado_por": CARGADO_POR, "origen": texto_origen(archivo, "Yields", fila)}
+        clave = (fecha.date(), turno.id, proceso.id)
+        existente = cargador.registros.get(clave)
+        if existente is not None and (existente.id in cargador.produccion_con_cambios
+                                      or existente.origen_carga == "app"):
+            reporte.agregar("Yields", fila, "corregido en la app", "No se toca: cargado o corregido en la app.")
+        else:
+            try:
+                cargador.guardar("RegistroProduccion", cargador.registros, clave, RegistroProduccion, campos)
+            except ValueError as error:
+                reporte.agregar("Yields", fila, "rechazada", f"No se carga el registro: {error}")
+        referencias.append({"fecha_produccion": fecha.date(), "turno": turno.nombre, "fruta_t": fruta,
+                            "aceite_kg": aceite, **{clave: _numero_o_nada(datos.get(columna)) for clave, columna in (
+                                ("mtph_planilla", "MTPH"), ("aceite_fruta_planilla", "Oil Content"),
+                                ("rendimiento_planilla", "Oil Yield"), ("eficiencia_planilla", "Efficiency"),
+                                ("eficiencia_boe_planilla", "BOE Efficiency"))}})
+    return cuentas, referencias
+
+
+def guardar_referencias_yields(referencias: list[dict], ruta: Path = RUTA_REFERENCIAS_YIELDS):
+    """comparar_yields() con los datos ya cargados (laboratorio y producción aprobada de la planta), en un CSV."""
+    from core.analisis import pares_con_emulsion, tabla_analisis
+    from core.produccion import tabla_produccion, toneladas_por_turno
+    import pandas as pd
+    with crear_sesion(crear_motor()) as sesion:
+        planta = sesion.scalars(select(Planta).where(Planta.nombre == PLANTA)).one()
+        pares = pares_con_emulsion(tabla_analisis(sesion, planta.id, con_plc=False),
+                                   pd.DataFrame(columns=["eboe", "fecha_hora", "aceite_emulsion"]))
+        tabla = comparar_yields(referencias, pares, toneladas_por_turno(sesion, planta.id),
+                                tabla_produccion(sesion, planta.id))
+    tabla.to_csv(ruta, sep=";", index=False, encoding="utf-8-sig", decimal=",")
+    return tabla
+
+
+def _numero_o_nada(valor) -> float | None:
+    try:
+        return numero(valor)
+    except ErrorFila:
+        return None
+
+
+def minutos_de(valor) -> float | None:
+    """Tiempo sin procesar de la hoja DT (hh:mm) en minutos: 02:48 → 168; vacío → None."""
+    if isinstance(valor, time):
+        return valor.hour * 60 + valor.minute
+    if isinstance(valor, datetime):
+        return valor.hour * 60 + valor.minute
+    hora = leer_hora(valor)
+    return None if hora is None else hora.hour * 60 + hora.minute
+
+
+def importar_dt(libro, archivo: str, planta: Planta, sesion: Session, resumen: dict, reporte: Reporte) -> dict:
+    """Hoja DT → ParadaPlanta (una por día de producción): "Downtime" (hh:mm) → minutos y "CIP" → motivo
+    (MOTIVOS_DT; el texto original va en texto_motivo). Los días sin tiempo ni motivo no se cargan. Devuelve
+    {motivo: días}."""
+    if "DT" not in libro.sheetnames:
+        return {}
+    existentes = {p.fecha_produccion: p for p in sesion.scalars(select(ParadaPlanta).where(
+        ParadaPlanta.planta_id == planta.id))}
+    cuentas = {}
+    for fila, datos in _filas_con_encabezado(libro["DT"], "Date"):
+        fecha = datos.get("Date")
+        minutos, texto = minutos_de(datos.get("Downtime")), _texto(datos.get("CIP"))
+        if not isinstance(fecha, datetime) or (minutos is None and texto is None):
+            continue
+        motivo = MOTIVOS_DT.get((texto or "").upper())
+        if texto and motivo is None:
+            reporte.agregar("DT", fila, "aviso", f'Motivo "{texto}" desconocido: se guarda el texto, sin motivo.')
+        campos = {"planta_id": planta.id, "fecha_produccion": fecha.date(), "minutos": minutos, "motivo": motivo,
+                  "texto_motivo": texto, "cargado_por": CARGADO_POR, "origen": texto_origen(archivo, "DT", fila)}
+        cuentas[motivo or "sin motivo"] = cuentas.get(motivo or "sin motivo", 0) + 1
+        if fecha.date() in existentes:
+            for k, v in campos.items():
+                setattr(existentes[fecha.date()], k, v)
+            resumen["ParadaPlanta"]["actualizados"] += 1
+        else:
+            existentes[fecha.date()] = ParadaPlanta(**campos)
+            sesion.add(existentes[fecha.date()])
+            resumen["ParadaPlanta"]["creados"] += 1
+    return cuentas
+
+
+def comparar_yields(referencias: list[dict], pares, toneladas, produccion) -> "pd.DataFrame":
+    """Por día de producción: rendimiento (kg/MT) y eficiencia de proceso (%) de la app (core.volatilizacion.
+    eficiencias_por_dia, la misma definición que LEDESMA: Σ aceite / Σ fruta de los turnos aprobados del día sobre el
+    aceite en fruta de entrada ponderado del día; días ≥ 60 t) contra los de la planilla (mediana de sus turnos del
+    día: "Oil Yield", "Efficiency" en % y "BOE Efficiency" en %)."""
+    import pandas as pd
+    from core.volatilizacion import eficiencias_por_dia
+    refs = pd.DataFrame(referencias)
+    if refs.empty:
+        return refs
+    planilla = refs.groupby("fecha_produccion", as_index=False).agg(
+        rendimiento_planilla=("rendimiento_planilla", "median"), eficiencia_planilla=("eficiencia_planilla", "median"),
+        eficiencia_boe_planilla=("eficiencia_boe_planilla", "median"), fruta_planilla=("fruta_t", "sum"))
+    for columna in ("eficiencia_planilla", "eficiencia_boe_planilla"):
+        planilla[columna] = planilla[columna] * 100
+    planilla["fecha_produccion"] = pd.to_datetime(planilla["fecha_produccion"])
+    app = eficiencias_por_dia(pares, None, toneladas, produccion)[
+        ["fecha_produccion", "temporada", "rendimiento", "eficiencia_proceso", "eficiencia_eboe", "fruta_t"]]
+    return planilla.merge(app.rename(columns={"rendimiento": "rendimiento_app", "eficiencia_proceso": "eficiencia_app",
+                                              "eficiencia_eboe": "eficiencia_eboe_app"}), on="fecha_produccion", how="left")
+
+
 def importar_smni(sesion: Session, ruta: Path = RUTA_EXCEL, planta: str = PLANTA, solo_nuevos: bool = False,
                   guardar: bool = True, reemplazar: bool = False) -> tuple[dict, Reporte, dict]:
     """Carga la planilla de SMNI. Devuelve (resumen por tabla, reporte, cuentas por hoja). Todo se guarda junto al
@@ -759,12 +918,19 @@ def importar_smni(sesion: Session, ruta: Path = RUTA_EXCEL, planta: str = PLANTA
         sesion.expire_all()
         reporte.agregar("—", 0, "aviso", f"--reemplazar: se borraron {borrados} registros cargados antes por el importador.")
     resumen = {tabla: {"creados": 0, "actualizados": 0, "sin_cambios": 0, "con_diferencias": 0}
-               for tabla in ("Proceso", "AnalisisScott", "LecturaOperacion", "RegistroProduccion", "MuestraCentrifuga")}
+               for tabla in ("Proceso", "AnalisisScott", "LecturaOperacion", "RegistroProduccion", "MuestraCentrifuga",
+                             "ParadaPlanta")}
     cargador = _Cargador(sesion, la_planta, resumen, reporte, solo_nuevos)
     cuentas = importar_laboratorio(libro, ruta.name, la_planta, cargador, reporte)
     cuentas_cen, referencias = importar_centrifugas(libro, ruta.name, la_planta, cargador, reporte, sesion)
     cuentas |= cuentas_cen
     reporte.referencias = referencias
+    cuentas_yields, reporte.referencias_yields = importar_yields(libro, ruta.name, la_planta, cargador, reporte)
+    cuentas_dt = importar_dt(libro, ruta.name, la_planta, sesion, resumen, reporte)
+    if "Yields" in libro.sheetnames:
+        cuentas["Yields"] = cuentas_yields
+    if "DT" in libro.sheetnames:
+        cuentas["DT"] = cuentas_dt
     if guardar:
         sesion.commit()
     else:
@@ -775,6 +941,9 @@ def importar_smni(sesion: Session, ruta: Path = RUTA_EXCEL, planta: str = PLANTA
 def texto_resumen(resumen: dict, reporte: Reporte, cuentas: dict, simulado: bool = False) -> str:
     lineas = [f"Importación de SMNI{' (SIMULACIÓN: no se guardó nada)' if simulado else ''}"]
     for hoja, c in cuentas.items():
+        if hoja in ("Yields", "DT"):
+            lineas.append(f"  {hoja}: " + ", ".join(f"{k} {v}" for k, v in c.items()))
+            continue
         lineas.append(f"  {hoja}: {c.get('pares', c.get('bloques'))} {'pares' if 'pares' in c else 'bloques'} con datos, "
                       f"{c['rechazados']} rechazados")
     for tabla, c in resumen.items():
@@ -803,3 +972,5 @@ if __name__ == "__main__":
     print(texto_resumen(resumen, reporte, cuentas, simulado=opciones.simular))
     if not opciones.simular:
         print(texto_referencias(guardar_referencias(reporte.referencias)))
+        guardar_referencias_yields(reporte.referencias_yields)
+        print(f"Yields contra la app por día: {RUTA_REFERENCIAS_YIELDS}")

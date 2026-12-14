@@ -76,8 +76,9 @@ No se usan: Hoja4, Oil per hour, Sheet3 y las tablas dinámicas.
   bloques con algún aceite anotado: 2025 trae ~8.500 bloques prellenados (tiempo de descarga, densidad y caudal de
   descarga) y solo ~1.400 con muestras. Equipo en "Primary centrifuge": **GEA 750** → SMN-CEN-01 y **Alfa Laval 450**
   → SMN-CEN-02 ("Alfalaval 449" es un error de tipeo: se toma como 450, marcado). Sin equipo: el del bloque anterior
-  del mismo día (el operario lo anota en el primer bloque); si no hay, la única primaria del mes; si ese mes hubo dos,
-  se rechaza la primaria del bloque.
+  del mismo día (el operario lo anota en el primer bloque); si no hay, la única primaria del mes; si ese mes hubo dos
+  (17 bloques), se carga en la GEA 750 con revisar = "primaria no identificada (fuera de las comparaciones entre
+  equipos)": entra en el total de la primaria, no en GEA 750 contra Alfa Laval 450 (pedido por Ramiro).
 - A la derecha del segundo "Stream", el bloque de la **pulidora** (Feed → emulsión, Oil → fase liviana, Heavy phase,
   Discharge con su tiempo entre descargas) → SMN-PUL-01.
 - Fechas: misma lógica que el laboratorio (control de secuencia, bloques copiados afuera, mismas marcas).
@@ -98,12 +99,22 @@ No se usan: Hoja4, Oil per hour, Sheet3 y las tablas dinámicas.
 ## 5. Producción (Yields) y paradas (DT)
 
 - Yields → `RegistroProduccion` (estado aprobado, origen importación): fecha = día de producción, Morning = M, Night = N,
-  fruta neta (MT) → `fruta_t`, aceite producido (kg) → `aceite_envasado_kg`. "No Production": se cuentan, no se cargan.
+  fruta neta (MT) → `fruta_t`, aceite producido (kg) → `aceite_envasado_kg`. "No Production" y filas sin turno: se
+  cuentan, no se cargan. Lo cargado o corregido en la app no se toca.
 - MTPH de planta, aceite en fruta, rendimiento, eficiencia y "BOE Efficiency" (desde mayo 2026) no se importan: la app
-  los calcula; los de la planilla quedan como referencia en el reporte.
+  los calcula; los de la planilla quedan como referencia en `data/referencias_yields_smni.csv` (`comparar_yields`: por
+  día, mediana de los turnos de la planilla contra `core.volatilizacion.eficiencias_por_dia`, la definición de LEDESMA).
+- Validación (14/12/2026): Morning 286, Night 281, No Production 64. 2025: 231 turnos, 53.489,9 t, 240.472 kg; 2026:
+  336 turnos, 76.424,6 t, 339.115,6 kg (= planilla). Mediana por turno de Efficiency 83,4 % (2025) y 84,0 % (2026);
+  BOE Efficiency 86,8 %. Por día (≥ 60 t con laboratorio), mediana planilla / app: eficiencia 2025 82,84 / 83,17 %,
+  2026 83,13 / 82,45 % (r = 0,90); rendimiento 4,48 / 4,48 y 4,48 / 4,47 kg/MT; BOE Efficiency contra eficiencia eBOE
+  86,9 / 86,8 % (136 días, r = 0,97). La planilla calcula la eficiencia por turno; la app, por día con el aceite en
+  fruta ponderado por toneladas: las diferencias de un día son de esa definición.
 - No hay jugo concentrado: la tarjeta de rendimiento de jugo no aplica.
-- DT (2026) → `ParadaPlanta`: Downtime (hh:mm) → minutos (00:00 = 0 min; vacío = sin dato); CIP: "YES" = CIP general,
-  "CENTRIFUGE" = limpieza de centrífugas, "END SEASON" = fin de temporada, "NO" = sin CIP.
+- DT (2026) → `ParadaPlanta` (una por día; se puede correr de nuevo: actualiza): Downtime (hh:mm) → minutos (00:00 =
+  0 min; vacío = sin dato); CIP: "YES" = CIP general, "CENTRIFUGE" = limpieza de centrífugas, "END SEASON" = fin de
+  temporada, "NO" = sin CIP; otro texto se guarda en `texto_motivo`, sin motivo. 64 días con parada (todos ago–oct),
+  182,9 h: CIP general 97,0 h (27 días), centrífugas 48,9 h (25), sin CIP 4,2 h (2), sin motivo 32,8 h (9, agosto).
 
 ## 6. Rangos (Parameters → RangoReferencia, fuente "Parameters SMNI")
 
