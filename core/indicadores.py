@@ -11,6 +11,7 @@ from statistics import mean
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from core.analisis import FUERA_DE_LOS_CALCULOS, resultado_analisis
 from core.calculos import aceite_en_fruta, eficiencia_eboe, rendimiento_eboe
 from core.models import AnalisisScott, Equipo, Linea, Planta, PuntoMuestreo
 
@@ -55,6 +56,11 @@ def resumen_eboe_por_temporada(sesion: Session, planta_id: int, eficiencia_minim
         entrada, salida = par.get("fruta entrada"), par.get("fruta salida")
         if entrada is None or salida is None:
             continue
+        # como core.analisis.tabla_analisis: sin los procesos fuera de las comparaciones (verano de SMNI) ni los
+        # análisis marcados fuera de los cálculos
+        if entrada.proceso.en_comparaciones is False or any(
+                FUERA_DE_LOS_CALCULOS in (a.revisar or "") for a in (entrada, salida)):
+            continue
         equipo = entrada.punto_muestreo.equipo
         grupo = grupos[(entrada.proceso.temporada, equipo.numero, equipo.codigo)]
         aceite_e = _aceite(planta, entrada)
@@ -81,5 +87,5 @@ def resumen_eboe_por_temporada(sesion: Session, planta_id: int, eficiencia_minim
 
 
 def _aceite(planta: Planta, analisis: AnalisisScott) -> float:
-    return aceite_en_fruta(planta, analisis.vol_ml, analisis.blanco_ml, analisis.normalidad,
-                           analisis.peso_muestra_g)
+    """Aceite en fruta (kg/MT): de la titulación o el valor reportado por la planta (core.analisis.resultado_analisis)."""
+    return resultado_analisis(planta, analisis, aceite_en_fruta)

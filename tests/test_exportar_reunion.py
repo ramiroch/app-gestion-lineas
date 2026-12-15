@@ -50,6 +50,7 @@ def base_con_personas(sesion, planta):  # noqa: F811
         _muestra(sesion, "N-CEN-01", momento, "emulsion", ml=20.0, analista=QUIMICOS[0], operador=CENTRIFUGAS)
     planta.omega_licor_objetivo_pct, planta.omega_fp_pct = 0.9, 0.1
     planta.caudal_aspersores_lh, planta.eficiencia_ref_rango_pct, planta.tolerancia_calibre_pct = 350.0, 85.0, 5.0
+    planta.grupos_programa, planta.cortes_mtph = "N0–N3; N4–N5; N6–N9", "11, 12, 13, 14"
     sesion.commit()
     return sesion, planta
 

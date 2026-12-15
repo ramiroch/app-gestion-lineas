@@ -164,6 +164,46 @@ Un único punto decide qué aplica, por los datos de la planta (`core/aplicabili
 
 La hoja DT no trae la hora: el turno de la parada se infiere del hueco más largo entre muestras del laboratorio
 del día. CIP general: 23 en el turno M, 3 en el N, 1 sin identificar; limpieza de centrífugas: 8 M y 17 sin
-identificar (1–2 h no se distinguen del muestreo). Eficiencia de proceso, mediana: turno del CIP 72,7 % contra
-84,9 % de los turnos sin parada (−12,2 puntos, p < 0,001); turno siguiente 84,7 % (igual). Por día: día del CIP
-78,9 % contra 85,0 %. La eficiencia eBOE no cambia (87,8 contra 86,9 %).
+identificar (1–2 h no se distinguen del muestreo). La eficiencia eBOE no cambia con las paradas.
+
+¿Pérdida o aceite que se envasa después? Eficiencia de proceso (mediana) del CIP general contra sin parada:
+
+| Turnos juntos | CIP | Sin parada | Diferencia | p |
+|---|---|---|---|---|
+| Solo el del CIP | 72,7 % | 85,5 % | −12,8 | < 0,001 |
+| CIP + siguiente | 79,2 % | 85,1 % | −5,9 | < 0,001 |
+| CIP + 2 | 80,2 % | 85,5 % | −5,3 | < 0,001 |
+| CIP + 3 (dos días) | 81,9 % | 83,7 % | −1,8 | 0,009 |
+| Día del CIP | 78,9 % | 85,0 % | −6,0 | < 0,001 |
+
+La caída sigue en el día y en los dos turnos juntos: no se explica por aceite que se envasa en el turno siguiente.
+Se achica al sumar dos días: puede ser aceite que se envasa más tarde o que se pierde en la limpieza; a confirmar con
+la planta (nivel de los tanques). Sistema › Paradas lo muestra con esta lectura automática (`core.paradas.lectura_cip`).
+
+## 9. Límites y alertas (etapa 7)
+
+`python -m core.fase1 --planta "San Miguel Natural Ingredients" --base 2025 --historico 2026` (con `--simular`
+primero, sobre una copia de la base). Fase I = 2025 completo, I-MR-S por turno, sin exclusiones del usuario, con las
+convenciones de LEDESMA (aceite en emulsión sin alerta inmediata; pH solo por rango). Los turnos de 2026 se evalúan en
+orden con los 10 días anteriores (como la operación diaria) y las alertas quedan "histórico".
+
+| Variable | Equipo | N | LC | LCS | LCI |
+|---|---|---|---|---|---|
+| Eficiencia eBOE (%) | eBOE 1 / 2 | 1.462 / 1.285 | 88,3 / 89,8 | 91,9 / 93,0 | 84,7 / 86,6 |
+| Aceite en salida (kg/MT) | eBOE 1 / 2 | 1.481 / 1.285 | 0,63 / 0,55 | 0,82 / 0,73 | 0,44 / 0,38 |
+| Aceite en emulsión (%) | eBOE 1 / 2 | 120 / 1.893 | 0,82 / 0,90 | 1,50 / 1,32 | 0,14 / 0,48 |
+| CP fase pesada (bar) | GEA 750 / Alfa Laval 450 | 740 / 133 | 4,9 / 1,6 | 7,1 / 2,0 | 2,7 / 1,2 |
+| Aceite en descarga (%) | GEA 750 / Alfa Laval 450 / pulidora | 970 / 189 / 1.149 | 0,27 / 0,36 / 1,50 | 0,61 / 1,00 / 4,04 | sin límite inferior |
+
+Sin límites: °Brix (no se mide) y pH (en 2025 no se anotó; en 2026 solo alerta por rango si hay uno). La emulsión del
+eBOE 1 tiene pocos datos en 2025 (120): sus límites son anchos. Las emulsiones sin entrada a la misma hora toman la
+fruta de la temporada (`core.fase1.completar_fruta`). Turnos: 330 de 2026 evaluados, 249 de 2025 (base) y 7 del verano
+como "sin evaluar". Alertas 2026: 182 (todas histórico): eficiencia 55, aceite en salida 54, aceite en emulsión 53
+(44 por rango 0,8–1 %), CP pesada 12, descarga 8.
+
+## 10. Exportación
+
+`python scripts/exportar_reunion.py --planta "San Miguel Natural Ingredients" --salida data/capturas/reunion_smni_2026`.
+Lo que no aplica queda "no generada" con el motivo: flowsheet (05a, 05b), rango de fase pesada (09, sin balance),
+condiciones de la primaria (16, caudal nominal a definir), confiabilidad del laboratorio 19e–19o (no se titula) y las
+de químicos (19d; sin analista).

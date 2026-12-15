@@ -12,6 +12,7 @@ La lógica (leer, filtrar, atajos de fechas) está en core/analisis.py; acá sol
 Para probarla sola: streamlit run app/filtros.py
 """
 
+import pandas as pd
 import streamlit as st
 
 from core.analisis import (ATAJO_PERSONALIZADO, Filtros, atajos, filtrar, opciones, rango_de_atajo, tabla_analisis,
@@ -21,7 +22,7 @@ from core.db import crear_motor, crear_sesion
 from core.produccion import tabla_produccion, toneladas_por_turno
 from core.models import Planta
 from core.operacion import lecturas_plc, preparar_plc
-from core.parametros import ParametrosIncompletos, agrupacion_planta, validar_parametros
+from core.parametros import ParametrosIncompletos, agrupacion_planta, cortes_justa_planta, validar_parametros
 from core.aplicabilidad import aplicabilidad
 from core.paradas import tabla_paradas
 from core.analisis_centrifugas import balance_por_muestreo, por_muestreo, rangos_centrifugas, tabla_muestras
@@ -366,3 +367,24 @@ def paradas_planta(planta_id: int):
     """Paradas de la planta (core.paradas.tabla_paradas), en caché 10 minutos."""
     with crear_sesion(motor()) as sesion:
         return tabla_paradas(sesion, planta_id)
+
+
+@st.cache_data(ttl=600, show_spinner="Calculando la eficiencia por día…")
+def eficiencias_dia_planta(planta_id: int, filtros: Filtros):
+    """Eficiencia eBOE y de proceso por día (core.volatilizacion.eficiencias_por_dia) de los análisis de la planta con
+    esos filtros (sin emulsión), en caché 10 minutos: la usan Análisis › Período y Sistema › Paradas."""
+    from core.analisis import pares_con_emulsion
+    from core.proceso import filtrar_produccion
+    from core.volatilizacion import eficiencias_por_dia
+    sin_emulsion = pd.DataFrame(columns=["eboe", "fecha_hora", "aceite_emulsion"])
+    pares = pares_con_emulsion(filtrar(tabla_planta(planta_id), filtros), sin_emulsion)
+    return eficiencias_por_dia(pares, None, toneladas_planta(planta_id),
+                               filtrar_produccion(produccion_planta(planta_id), filtros))
+
+
+@st.cache_data(ttl=600)
+def cortes_justa_de_planta(planta_id: int) -> list[float]:
+    """Cortes de MTPH de la comparación justa entre eBOE de la planta (core.parametros.cortes_justa_planta). Da
+    ParametrosIncompletos si faltan."""
+    with crear_sesion(motor()) as sesion:
+        return cortes_justa_planta(sesion.get(Planta, planta_id))

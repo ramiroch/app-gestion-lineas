@@ -118,6 +118,8 @@ class Planta(Base):
     - grupos_programa: cómo se agrupan los programas en los modelos (core.efectos), como texto: "N0–N3; N4–N5; N6–N9"
       (programas N) o "≤ 9; 9,5–10,5; ≥ 11" (programas numéricos). Vacío = a definir: el modelo va sin el programa.
     - cortes_mtph: límites de los rangos de MTPH de los modelos, como texto ("11, 12, 13, 14" → ≤ 11, 11–12, …, > 14).
+    - cortes_mtph_justa: límites de los rangos de MTPH de la comparación justa entre eBOE (Análisis › Factores), como
+      texto ("10, 12" → ≤ 10, 10–12, > 12).
     """
 
     __tablename__ = "planta"
@@ -146,6 +148,7 @@ class Planta(Base):
     mostrar_personas: Mapped[bool | None] = mapped_column(Boolean)
     grupos_programa: Mapped[str | None] = mapped_column(String(100))
     cortes_mtph: Mapped[str | None] = mapped_column(String(100))
+    cortes_mtph_justa: Mapped[str | None] = mapped_column(String(100))
 
     cliente: Mapped["Cliente"] = relationship(back_populates="plantas")
     lineas: Mapped[list["Linea"]] = relationship(back_populates="planta")

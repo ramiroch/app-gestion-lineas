@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core.estadistica import media_ponderada_por_turno
+from core.formato import con_signo
 from core.models import ParadaPlanta, Planta
 from core.proceso import resumen_proceso
 from core.turnos import fecha_produccion, turno_de
@@ -182,24 +183,60 @@ def categorias_de_turnos(turnos: pd.DataFrame, paradas_con_turno: pd.DataFrame, 
     return pd.DataFrame(filas, columns=["fecha_produccion", "turno", "categoria", "motivo"])
 
 
+def _por_turno(pares: pd.DataFrame, toneladas: pd.DataFrame, produccion: pd.DataFrame) -> pd.DataFrame:
+    """Sumas por turno (día de producción como date + turno) para armar la eficiencia de un turno o de varios juntos
+    sin recorrerlos uno por uno (los mismos valores que core.proceso.resumen_proceso): entrada_suma y entrada_n (aceite
+    en fruta de entrada de los pares), eficiencia_suma y n_pares, t (toneladas para ponderar, > 0 o vacío), fruta (Σ
+    fruta de los registros con fruta > 0), fruta_con_aceite y aceite (registros con fruta y aceite)."""
+    claves = ["dia", "turno"]
+    p = pares.assign(dia=pd.to_datetime(pares["fecha_produccion"]).dt.date)
+    base = p.groupby(claves).agg(entrada_suma=("aceite_fruta", "sum"), entrada_n=("aceite_fruta", "count"),
+                                 eficiencia_suma=("eficiencia_pct", "sum"), eficiencia_n=("eficiencia_pct", "count"),
+                                 n_pares=("eficiencia_pct", "size"))
+    t = toneladas.assign(dia=pd.to_datetime(toneladas["fecha_produccion"]).dt.date)
+    t = t[t["fruta_t"] > 0].groupby(claves)["fruta_t"].sum().rename("t")
+    todos = produccion.assign(dia=pd.to_datetime(produccion["fecha_produccion"]).dt.date)
+    r = todos[todos["fruta_t"] > 0]
+    con = r.dropna(subset=["aceite_envasado_kg"])
+    prod = pd.concat([r.groupby(claves)["fruta_t"].sum().rename("fruta"),
+                      con.groupby(claves)["fruta_t"].sum().rename("fruta_con_aceite"),
+                      con.groupby(claves)["aceite_envasado_kg"].sum().rename("aceite"),
+                      todos.groupby(claves).size().rename("registros")], axis=1)
+    return base.join(t, how="outer").join(prod, how="outer")
+
+
+def _eficiencia_de(filas: pd.DataFrame) -> dict:
+    """Eficiencia de proceso (%) y eBOE (%) de un conjunto de turnos (filas de _por_turno), como resumen_proceso: el
+    aceite en fruta de entrada ponderado por las toneladas de cada turno (simple si ninguno tiene) y el rendimiento =
+    Σ aceite / Σ fruta de los registros con los dos datos."""
+    def ponderada(suma, n):
+        medias = filas[suma] / filas[n]
+        con_t = filas[(filas[n] > 0) & filas["t"].notna()]
+        if len(con_t):
+            return float((medias[con_t.index] * con_t["t"]).sum() / con_t["t"].sum())
+        total = filas[n].sum()
+        return float(filas[suma].sum() / total) if total else None
+    entrada = ponderada("entrada_suma", "entrada_n")
+    fruta_aceite = filas["fruta_con_aceite"].sum()
+    rendimiento = filas["aceite"].sum() / fruta_aceite if fruta_aceite > 0 else None
+    fruta = filas["fruta"].sum()
+    return {"eficiencia_eboe": ponderada("eficiencia_suma", "eficiencia_n"),
+            "eficiencia_proceso": rendimiento / entrada * 100 if rendimiento is not None and entrada else None,
+            "fruta_t": float(fruta) if fruta > 0 else None}
+
+
 def eficiencia_por_turno(pares: pd.DataFrame, toneladas: pd.DataFrame, produccion: pd.DataFrame) -> pd.DataFrame:
     """Por turno de producción: eficiencia eBOE (%, media de los pares del turno), eficiencia de proceso (%, la de
     Análisis › Proceso con el registro aprobado del turno: rendimiento del turno / aceite en fruta de entrada del
     turno) y fruta_t. pares: core.analisis.pares_con_emulsion() con eficiencia_pct; produccion: registros aprobados.
-    Columnas fecha_produccion (como en pares), turno, eficiencia_eboe, eficiencia_proceso, fruta_t, n_pares."""
+    Columnas fecha_produccion (date), turno, eficiencia_eboe, eficiencia_proceso, fruta_t, n_pares."""
     columnas = ["fecha_produccion", "turno", "eficiencia_eboe", "eficiencia_proceso", "fruta_t", "n_pares"]
     if pares.empty:
         return pd.DataFrame(columns=columnas)
-    por_turno = ({(pd.Timestamp(d), t): sub for (d, t), sub in produccion.groupby(["fecha_produccion", "turno"])}
-                 if len(produccion) else {})
-    filas = []
-    for (dia, turno), sub in pares.groupby(["fecha_produccion", "turno"], sort=True):
-        totales = resumen_proceso(sub, toneladas, por_turno.get((pd.Timestamp(dia), turno),
-                                                                produccion.iloc[0:0]))["totales"]
-        filas.append({"fecha_produccion": dia, "turno": turno,
-                      "eficiencia_eboe": media_ponderada_por_turno(sub, "eficiencia_pct", toneladas)["valor"],
-                      "eficiencia_proceso": totales["eficiencia_proceso"], "fruta_t": totales["fruta_t"],
-                      "n_pares": len(sub)})
+    sumas = _por_turno(pares, toneladas, produccion)
+    sumas = sumas[sumas["n_pares"].fillna(0) > 0]
+    filas = [{"fecha_produccion": dia, "turno": turno, **_eficiencia_de(sumas.loc[[(dia, turno)]]),
+              "n_pares": int(sumas.loc[(dia, turno), "n_pares"])} for dia, turno in sumas.index]
     return pd.DataFrame(filas, columns=columnas)
 
 
@@ -246,3 +283,86 @@ def textos_paradas(paradas: pd.DataFrame) -> list[str]:
     con = con_parada(paradas).sort_values("fecha_produccion")
     return [f"{pd.Timestamp(f):%d/%m/%Y}: {m}, {h:.1f} h".replace(".", ",")
             for f, m, h in zip(con["fecha_produccion"], con["motivo"], con["horas"])]
+
+
+# ---------------------------------------------------------------- ¿pérdida o aceite que se envasa después?
+
+VENTANA_SIN_PARADA = "sin parada"
+
+
+def eficiencia_en_ventanas(pares: pd.DataFrame, toneladas: pd.DataFrame, produccion: pd.DataFrame,
+                           paradas_con_turno: pd.DataFrame, orden: list[str], n_turnos: int) -> pd.DataFrame:
+    """Eficiencia de proceso de ventanas de n_turnos turnos seguidos (Σ aceite envasado / Σ fruta de los turnos, sobre
+    el aceite en fruta de entrada ponderado: la de core.proceso.resumen_proceso con los turnos juntos).
+
+    Si el CIP deja aceite en los tanques que se envasa en el turno siguiente, la eficiencia del turno de la parada baja
+    pero la de la ventana (parada + siguientes) no. Una ventana por turno de producción: categoria = motivo de la
+    parada si la ventana empieza en el turno de una parada (turno inferido, turno_de_la_parada), VENTANA_SIN_PARADA si
+    ningún día de la ventana tuvo parada (ni sin turno identificado), vacía en otro caso. Solo ventanas con registro de
+    producción en todos sus turnos. Columnas: fecha_produccion (inicio, date), turno, categoria, eficiencia_proceso,
+    fruta_t.
+    """
+    columnas = ["fecha_produccion", "turno", "categoria", "eficiencia_proceso", "fruta_t"]
+    if pares.empty or produccion.empty:
+        return pd.DataFrame(columns=columnas)
+    sumas = _por_turno(pares, toneladas, produccion)
+    con_registro = set(sumas.index[sumas["registros"].fillna(0) > 0])
+    con_pares = set(sumas.index[sumas["n_pares"].fillna(0) > 0])
+    parada_en = {(pd.Timestamp(d).date(), t): m for d, t, m in
+                 zip(paradas_con_turno["fecha_produccion"], paradas_con_turno["turno"], paradas_con_turno["motivo"])
+                 if t != NO_IDENTIFICADO}
+    dias_con = {pd.Timestamp(d).date() for d in paradas_con_turno["fecha_produccion"]}
+    filas = []
+    for inicio in sorted(con_registro):
+        ventana = [inicio]
+        for _ in range(n_turnos - 1):
+            ventana.append(turno_siguiente(*ventana[-1], orden))
+        if not all(clave in con_registro for clave in ventana) or not con_pares & set(ventana):
+            continue
+        if inicio in parada_en:
+            categoria = parada_en[inicio]
+        elif not {d for d, _ in ventana} & dias_con:
+            categoria = VENTANA_SIN_PARADA
+        else:
+            continue
+        resultado = _eficiencia_de(sumas.loc[ventana])
+        filas.append({"fecha_produccion": inicio[0], "turno": inicio[1], "categoria": categoria,
+                      "eficiencia_proceso": resultado["eficiencia_proceso"], "fruta_t": resultado["fruta_t"]})
+    return pd.DataFrame(filas, columns=columnas)
+
+
+def comparar_ventanas(ventanas: pd.DataFrame) -> pd.DataFrame:
+    """Mediana de la eficiencia de proceso de las ventanas de cada motivo contra las sin parada: n, mediana,
+    diferencia (puntos) y p de Mann-Whitney (vacío con menos de 3 de un lado)."""
+    datos = ventanas.dropna(subset=["eficiencia_proceso"])
+    base = datos.loc[datos["categoria"] == VENTANA_SIN_PARADA, "eficiencia_proceso"]
+    filas = [{"motivo": VENTANA_SIN_PARADA, "n": len(base), "mediana": base.median() if len(base) else None,
+              "diferencia": None, "p": None}]
+    for motivo, grupo in datos[datos["categoria"] != VENTANA_SIN_PARADA].groupby("categoria", sort=True):
+        valores = grupo["eficiencia_proceso"]
+        p = (float(stats.mannwhitneyu(valores, base, alternative="two-sided").pvalue)
+             if len(valores) >= 3 and len(base) >= 3 else None)
+        filas.append({"motivo": motivo, "n": len(valores), "mediana": float(valores.median()),
+                      "diferencia": float(valores.median() - base.median()) if len(base) else None, "p": p})
+    return pd.DataFrame(filas, columns=["motivo", "n", "mediana", "diferencia", "p"])
+
+
+def lectura_cip(dia: dict | None, dos_turnos: dict | None, alfa: float = 0.05) -> str:
+    """Cómo leer la caída del turno con parada. dia y dos_turnos: la fila de un motivo de comparar_con_paradas (día) y
+    de comparar_ventanas (turno de la parada + el siguiente), con diferencia y p.
+
+    Si el día o los dos turnos juntos no difieren de los sin parada (p ≥ alfa o sin prueba), la caída del turno es
+    aceite que queda en los tanques y se envasa después: no es pérdida. Si los dos difieren, la caída sigue en el
+    día y en la suma: no se explica por envasar después.
+    """
+    def difiere(fila):
+        return fila is not None and fila.get("p") is not None and not pd.isna(fila["p"]) and fila["p"] < alfa
+
+    if not difiere(dia) or not difiere(dos_turnos):
+        return ("En el día o en los dos turnos juntos (parada + siguiente) la eficiencia de proceso no difiere de la "
+                "de los días y turnos sin parada: la caída del turno de la parada es aceite que queda en los tanques y "
+                "se envasa después, no una pérdida.")
+    return (f"La caída sigue en el día ({con_signo(dia['diferencia'], 1)} puntos) y en los dos turnos juntos "
+            f"({con_signo(dos_turnos['diferencia'], 1)} puntos), contra los días y turnos sin parada: no se explica por aceite "
+            "que se envasa en el turno siguiente. Puede ser aceite que se pierde en la limpieza o que se envasa más "
+            "tarde todavía; hay que confirmarlo con la planta (por ejemplo, con el nivel de los tanques).")

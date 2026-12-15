@@ -33,7 +33,7 @@ COMPLETOS = {"blanco_ml": 0.2, "factor_aceite_fruta": 68.8416, "factor_aceite_em
              "sigma_alerta_inmediata": 4.0, "horas_rondas": "05:10, 07:10", "tolerancia_fp_verde_pct": 10.0,
              "tolerancia_fp_amarillo_pct": 20.0, "omega_licor_objetivo_pct": 0.9, "omega_fp_pct": 0.1,
              "caudal_aspersores_lh": 350.0, "tolerancia_calibre_pct": 5.0, "eficiencia_ref_rango_pct": 85.0,
-             "grupos_programa": "N0–N3; N4–N5; N6–N9", "cortes_mtph": "11, 12, 13, 14"}
+             "grupos_programa": "N0–N3; N4–N5; N6–N9", "cortes_mtph": "11, 12, 13, 14", "cortes_mtph_justa": "10, 12"}
 
 
 def test_devuelve_los_parametros(sesion):
@@ -66,7 +66,8 @@ def test_faltan_todos(sesion):
             "caudal de fase pesada (%), la tolerancia amarilla del caudal de fase pesada (%), el aceite objetivo en "
             "el licor (%), el aceite supuesto en la fase pesada que vuelve al eBOE (%), el agua de los aspersores "
             "(L/h), la eficiencia de referencia del rango de fase pesada (%), la tolerancia de calibre entre entrada "
-            "y salida (%), los grupos de programa y los cortes de MTPH. Completalos"
+            "y salida (%), los grupos de programa, los cortes de MTPH y los cortes de MTPH de la comparación justa. "
+            "Completalos"
             ) in str(error.value)
 
 

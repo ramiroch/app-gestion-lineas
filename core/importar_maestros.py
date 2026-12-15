@@ -40,7 +40,7 @@ COLUMNAS = {
                "umbral_paralelo_lh", "turnos_fin_episodio", "turnos_para_alertar", "sigma_alerta_inmediata",
                "horas_rondas", "tolerancia_fp_verde_pct", "tolerancia_fp_amarillo_pct", "omega_licor_objetivo_pct",
                "omega_fp_pct", "caudal_aspersores_lh", "tolerancia_calibre_pct", "mostrar_personas",
-               "eficiencia_ref_rango_pct", "grupos_programa", "cortes_mtph"],
+               "eficiencia_ref_rango_pct", "grupos_programa", "cortes_mtph", "cortes_mtph_justa"],
     "Turno": ["cliente", "planta", "nombre", "hora_inicio", "hora_fin"],
     "Linea": ["cliente", "planta", "nombre"],
     "Equipo": ["codigo", "cliente", "planta", "linea", "nombre", "tipo", "numero", "modelo",
@@ -258,6 +258,8 @@ def _fila_planta(sesion: Session, datos: dict):
         "mostrar_personas": _si_no(datos["mostrar_personas"], por_defecto=False),
         "grupos_programa": _texto_validado(datos["grupos_programa"], leer_grupos_programa, "Grupos de programa"),
         "cortes_mtph": _texto_validado(datos["cortes_mtph"], leer_cortes_mtph, "Cortes de MTPH"),
+        "cortes_mtph_justa": _texto_validado(datos["cortes_mtph_justa"], leer_cortes_mtph,
+                                             "Cortes de MTPH de la comparación justa"),
     }
     return _buscar(cliente.plantas, nombre=campos["nombre"]), campos
 

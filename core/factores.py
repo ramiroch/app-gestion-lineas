@@ -34,7 +34,7 @@ from core.analisis import con_fuente
 from core.comparaciones import comparar_grupos
 from core.estadistica import media_ponderada_por_turno
 from core.formato import numero, texto_p
-from core.parametros import leer_programa
+from core.parametros import leer_programa, rango_mtph_de
 from core.programa import numero_programa
 from core.regresion import regresiones_por_grupo
 
@@ -566,15 +566,19 @@ def _grupos_de(programas: pd.Series, agrupacion: dict | None) -> pd.Series:
     return pd.to_numeric(programas, errors="coerce").map(lambda v: grupo_programa(v, agrupacion))
 
 
-def grupo_mtph(mtph) -> str | None:
-    """≤ 10, 10–12 (más de 10 hasta 12) o > 12 MTPH."""
-    if pd.isna(mtph):
+def grupo_mtph(mtph, cortes: list[float] | None = None) -> str | None:
+    """Rango de MTPH de la comparación justa con los cortes de la planta (Planta.cortes_mtph_justa: "10, 12" → ≤ 10,
+    10–12 (más de 10 hasta 12) o > 12; core.parametros.rango_mtph_de). cortes None = GRUPOS_MTPH (10, 12), para las
+    pruebas."""
+    if mtph is None or pd.isna(mtph):
         return None
+    if cortes is not None:
+        return rango_mtph_de(mtph, cortes)
     return GRUPOS_MTPH[0] if mtph <= 10 else GRUPOS_MTPH[1] if mtph <= 12 else GRUPOS_MTPH[2]
 
 
 def preparar_celdas(pares: pd.DataFrame, cortes_calibre: list[float], cortes_emulsion: list[float],
-                    agrupacion: dict | None = None) -> pd.DataFrame:
+                    agrupacion: dict | None = None, cortes_mtph: list[float] | None = None) -> pd.DataFrame:
     """Pares con todos los datos de las celdas (calibre, programa, MTPH y emulsión), con sus grupos.
 
     Todas las versiones de la comparación usan estos mismos pares: así lo único que cambia es la corrección.
@@ -583,7 +587,7 @@ def preparar_celdas(pares: pd.DataFrame, cortes_calibre: list[float], cortes_emu
                                  "eficiencia_pct"])
     return datos.assign(quintil=asignar_quintil(datos["frutos_10kg"], cortes_calibre),
                         grupo_programa=datos["programa_num"].map(lambda v: grupo_programa(v, agrupacion)),
-                        grupo_mtph=datos["tph"].map(grupo_mtph),
+                        grupo_mtph=datos["tph"].map(lambda v: grupo_mtph(v, cortes_mtph)),
                         cuartil_emulsion=asignar_cuartil(datos["aceite_emulsion"], cortes_emulsion))
 
 

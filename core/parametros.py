@@ -32,6 +32,7 @@ DESCRIPCION_PARAMETROS = {
     "tolerancia_calibre_pct": "la tolerancia de calibre entre entrada y salida (%)",
     "grupos_programa": "los grupos de programa",
     "cortes_mtph": "los cortes de MTPH",
+    "cortes_mtph_justa": "los cortes de MTPH de la comparación justa",
 }
 
 
@@ -167,6 +168,16 @@ def clave_de_rango(etiqueta: str) -> tuple:
         return (0, leer_programa(primero)[1], lado, "")
     except ValueError:
         return (1, 0.0, 0, str(etiqueta))
+
+
+def cortes_justa_planta(planta: Planta) -> list[float]:
+    """Cortes de MTPH de la comparación justa entre eBOE de la planta (cortes_mtph_justa, con leer_cortes_mtph). Error
+    claro (ParametrosIncompletos) si falta o está mal escrito."""
+    texto = validar_parametros(planta, ["cortes_mtph_justa"])["cortes_mtph_justa"]
+    try:
+        return leer_cortes_mtph(texto)
+    except ValueError as error:
+        raise ParametrosIncompletos(f'La planta "{planta.nombre}": {error}') from None
 
 
 def agrupacion_planta(planta: Planta) -> dict:

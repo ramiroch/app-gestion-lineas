@@ -30,8 +30,8 @@ from core.repetidas import sin_entradas_repetidas
 from core.precios import SIN_PRECIOS, UNIDADES, Precios, guardar_precios, leer_precios, usd
 from descargas import Descargas
 from core.aplicabilidad import JUGO, PLC
-from core.parametros import ParametrosIncompletos
-from filtros import (agrupacion_de_planta, aplica_planta, casilla_repetidas, filtros_elegidos, planta_elegida, produccion_planta, tabla_emulsion_planta, tabla_planta,
+from core.parametros import ParametrosIncompletos, etiquetas_mtph
+from filtros import (agrupacion_de_planta, cortes_justa_de_planta, aplica_planta, casilla_repetidas, filtros_elegidos, planta_elegida, produccion_planta, tabla_emulsion_planta, tabla_planta,
                      toneladas_planta)
 from graficos import GRIS, barras_importancia, cascada, cascada_pasos, columnas_agrupadas, intervalos, intervalos_agrupados
 
@@ -272,9 +272,18 @@ def bloque_esponja(pares: pd.DataFrame, cortes: list[float], toneladas: pd.DataF
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def justa_en_cache(pares: pd.DataFrame, cortes: list[float], cortes_emulsion: list[float], agrupacion: dict):
-    datos = preparar_celdas(pares, cortes, cortes_emulsion, agrupacion)
+def justa_en_cache(pares: pd.DataFrame, cortes: list[float], cortes_emulsion: list[float], agrupacion: dict,
+                   cortes_mtph: list[float]):
+    datos = preparar_celdas(pares, cortes, cortes_emulsion, agrupacion, cortes_mtph)
     return datos, comparacion_justa(datos)
+
+
+def justa_resumen(pares, cortes, cortes_emulsion, agrupacion):
+    """Resumen de la comparación justa para la frase del resumen (vacío si la planta no tiene sus cortes de MTPH)."""
+    try:
+        return justa_en_cache(pares, cortes, cortes_emulsion, agrupacion, cortes_justa_de_planta(planta_elegida()))[1]
+    except ParametrosIncompletos:
+        return pd.DataFrame()
 
 
 def otra_fuente(fuente: str) -> str:
@@ -289,8 +298,16 @@ def del_fuente(fuente: str) -> str:
 def bloque_justa(pares: pd.DataFrame, otros: pd.DataFrame, fuente: str, cortes: list[float], cortes_emulsion: list[float],
                  registro: Descargas) -> None:
     st.subheader("5. Comparación justa entre eBOE")
+    try:
+        cortes_mtph = cortes_justa_de_planta(planta_elegida())
+    except ParametrosIncompletos as error:
+        st.warning(str(error))
+        return
+    agrupacion = agrupacion_de_planta(planta_elegida())
+    grupos = ", ".join(g["etiqueta"] for g in agrupacion["grupos_programa"])
     st.caption(f"Se compara cada eBOE contra el promedio de los otros dentro de celdas de fruta y operación parecidas: "
-               f"calibre (quintil) × programa (N0–N3, N4–N5, N6–N9); después además × MTPH (≤ 10, 10–12, > 12) × "
+               f"calibre (quintil) × programa ({grupos}); después además × MTPH "
+               f"({', '.join(etiquetas_mtph(cortes_mtph))}, cortes de la planta) × "
                f"temporada; y después además × cuartil de aceite en emulsión. Solo entran las celdas con al menos "
                f"{N_MINIMO_JUSTA} pares de cada eBOE; las diferencias de las celdas se promedian ponderando por los pares "
                "del eBOE. Todas las versiones usan los mismos pares (los que tienen calibre, programa, MTPH y emulsión); "
@@ -298,12 +315,12 @@ def bloque_justa(pares: pd.DataFrame, otros: pd.DataFrame, fuente: str, cortes: 
     if not casilla_repetidas("justa_repetidas"):
         pares, otros = sin_entradas_repetidas(pares), sin_entradas_repetidas(otros)
         st.caption("Sin las entradas repetidas en varios eBOE (posible copia).")
-    datos, resumen = justa_en_cache(pares, cortes, cortes_emulsion, agrupacion_de_planta(planta_elegida()))
+    datos, resumen = justa_en_cache(pares, cortes, cortes_emulsion, agrupacion, cortes_mtph)
     if resumen.empty:
         st.info("Hace falta más de un eBOE para comparar.")
         return
     st.markdown(f"**{frase_justa(resumen)}**")
-    otra = justa_en_cache(otros, cortes, cortes_emulsion, agrupacion_de_planta(planta_elegida()))[1]
+    otra = justa_en_cache(otros, cortes, cortes_emulsion, agrupacion, cortes_mtph)[1]
     if not otra.empty:
         st.caption(f"Con el programa y la MTPH {del_fuente(otra_fuente(fuente))}: {frase_justa(otra)}")
     st.info(NOTA_JUSTA)
@@ -687,7 +704,7 @@ def pestana_factores(registro: Descargas) -> None:
                    modelo_en_cache(por_fuente[fuente][1], "eficiencia_pct", False))
         for frase in resumen_factores(quintiles, eboes, descomposicion, perdido, comparacion, nueva,
                                       precios.aceite_usd_kg, esponja=esponja,
-                                      justa=justa_en_cache(por_fuente[fuente][0], cortes, cortes_emulsion, agrupacion)[1],
+                                      justa=justa_resumen(por_fuente[fuente][0], cortes, cortes_emulsion, agrupacion),
                                       modelos=modelos, balance=balance):
             st.markdown(f"- {frase}")
         st.caption(f"La comparación entre eBOE y los modelos usan la eficiencia, con el programa y la MTPH "

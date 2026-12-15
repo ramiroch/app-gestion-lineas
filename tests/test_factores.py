@@ -569,3 +569,11 @@ def test_grupos_de_programa_de_la_planta():
     assert numero_de_programa("11,5", limon) == 11.5 and numero_de_programa("N3", limon) is None
     assert numero_de_programa("N3", naranja) == 3 and numero_de_programa("9", naranja) is None
     assert numero_de_programa("N3") == 3
+
+
+def test_grupo_mtph_de_la_comparacion_justa_con_los_cortes_de_la_planta():
+    from core.factores import GRUPOS_MTPH, grupo_mtph
+    valores = [9.0, 10.0, 11.0, 12.0, 12.5, None]
+    assert [grupo_mtph(v, [10, 12]) for v in valores] == [grupo_mtph(v) for v in valores]   # LEDESMA: igual que antes
+    assert [grupo_mtph(v) for v in valores[:5]] == [GRUPOS_MTPH[0]] * 2 + [GRUPOS_MTPH[1]] * 2 + [GRUPOS_MTPH[2]]
+    assert [grupo_mtph(v, [11, 13, 15]) for v in (10.0, 12.0, 14.0, 16.0)] == ["≤ 11", "11–13", "13–15", "> 15"]

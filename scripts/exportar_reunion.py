@@ -40,8 +40,8 @@ sys.path.insert(0, str(RAIZ))
 import graficos as g  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 
-from core.analisis import Filtros, pares_con_emulsion, tabla_analisis, tabla_emulsion  # noqa: E402
-from core.analisis_centrifugas import (ORDEN_EQUIPOS, PRIMARIA, SECUNDARIA, VARIABLES as VARIABLES_CEN,  # noqa: E402
+from core.analisis import Filtros, filtrar, pares_con_emulsion, tabla_analisis, tabla_emulsion  # noqa: E402
+from core.analisis_centrifugas import (orden_equipos, PRIMARIA, SECUNDARIA, VARIABLES as VARIABLES_CEN,  # noqa: E402
                                        balance_por_muestreo, para_revisar, caudal_nominal_primaria, por_muestreo,
                                        primarias_por_turno, rangos_centrifugas, resumen_temporadas, tabla_muestras,
                                        valores_por_variable)
@@ -59,7 +59,7 @@ from core.emulsion import dilucion_por_turno, resumen_dilucion  # noqa: E402
 from core.exportar import excel_de_tablas, nombre_de_archivo  # noqa: E402
 from core.factores import (agregar_dia_proceso, cortes_cuartiles, esponja_por_cuartil, por_categoria,  # noqa: E402
                            preparar_pares, separar_errores)
-from core.fase_pesada import mediana_por, parametros_fase_pesada, tabla_fase_pesada  # noqa: E402
+from core.fase_pesada import mediana_por, parametros_fase_pesada, tabla_para_modelos  # noqa: E402
 from core.formato import con_signo, numero, texto_p  # noqa: E402
 from core.gestion_alertas import listar_alertas  # noqa: E402
 from core.indicadores import resumen_eboe_por_temporada  # noqa: E402
@@ -74,7 +74,8 @@ from core.mensual import (cajas_por_mes, eficiencia_eboe_planta_por_mes, eficien
                           eje_de_meses, etiqueta_mes, mes_de, por_mes_y_eboe)
 from core.models import Planta  # noqa: E402
 from core.muestreo import diferencia_por_eboe, eficiencia_por_calibre, pares_calibre, prueba_pareada  # noqa: E402
-from core.parametros import validar_parametros  # noqa: E402
+from core.aplicabilidad import ANALISTA, TITULACION, aplicabilidad  # noqa: E402
+from core.parametros import ParametrosIncompletos, agrupacion_planta, validar_parametros  # noqa: E402
 from core.personas import (ACLARACION, AJUSTE_EBOE, AJUSTE_PRIMARIA, anonimizar, brecha_turno_t,  # noqa: E402
                            datos_eboe, datos_primaria, lectura_por_quimico, medias_por_grupo, operadores_eboe,
                            personas_centrifugas, turno_por_temporada)
@@ -210,8 +211,9 @@ class Contexto:
         pid = planta.id
         self.temporadas = temporadas_con_datos(sesion, planta)              # {2024: (desde, hasta)}, como los botones
         self.actual = max(self.temporadas)
-        self.fruta = tabla_analisis(sesion, pid)
-        self.emulsion = tabla_emulsion(sesion, pid)
+        # sin los procesos fuera de las comparaciones (la fruta de verano de SMNI): filtrar() sin período los saca
+        self.fruta = filtrar(tabla_analisis(sesion, pid), Filtros())
+        self.emulsion = filtrar(tabla_emulsion(sesion, pid), Filtros())
         self.toneladas = toneladas_por_turno(sesion, pid)
         produccion = tabla_produccion(sesion, pid)
         self.produccion = {t: filtrar_produccion(produccion, Filtros(desde=d, hasta=h))
@@ -221,6 +223,7 @@ class Contexto:
         self.muestras = tabla_muestras(sesion, pid)
         self.balance = balance_por_muestreo(por_muestreo(self.muestras)) if not self.muestras.empty else self.muestras
         self.rangos_cen = rangos_centrifugas(sesion, pid)
+        self.aplica = aplicabilidad(sesion, pid)          # qué análisis aplican a la planta
         self.cambios = listar_cambios(sesion, pid)
         self.operadores, self.personas = operadores_eboe(sesion, pid), personas_centrifugas(sesion, pid)
         self.resumen: dict = {"planta": planta.nombre, "temporadas": {str(t): {} for t in self.temporadas}}
@@ -237,13 +240,27 @@ class Contexto:
     def parametros_fp(self) -> dict:
         return parametros_fase_pesada(self.planta)
 
+    @property
+    def agrupacion(self) -> dict:
+        """Grupos de programa y cortes de MTPH de la planta (sin ellos, las figuras de los modelos quedan "no
+        generada" con el motivo)."""
+        return agrupacion_planta(self.planta)
+
+    def balance_fp(self) -> dict | None:
+        """Los parámetros del balance de fase pesada, o None si la planta no los tiene (los modelos usan entonces solo
+        la fase pesada específica: core.fase_pesada.tabla_sin_balance)."""
+        try:
+            return self.parametros_fp()
+        except ParametrosIncompletos:
+            return None
+
     def tabla_fp(self, comparar: bool) -> pd.DataFrame:
-        return self.una(f"fp_{comparar}", lambda: tabla_fase_pesada(self.pares_comp if comparar else self.pares,
-                                                                    self.parametros_fp()))
+        return self.una(f"fp_{comparar}", lambda: tabla_para_modelos(self.pares_comp if comparar else self.pares,
+                                                                     self.balance_fp()))
 
     def base(self) -> pd.DataFrame:
         """Pares para los modelos (core.efectos.preparar_datos), sin entradas repetidas: comparan eBOE."""
-        return self.una("base", lambda: preparar_datos(self.tabla_fp(True)))
+        return self.una("base", lambda: preparar_datos(self.tabla_fp(True), self.agrupacion))
 
     def primarias(self) -> pd.DataFrame:
         quimicos = self.personas[["codigo", "fecha_hora", "analista"]] if not self.personas.empty else None
@@ -502,6 +519,7 @@ def fig_08(ctx: Contexto) -> list[Figura]:
 # ---------------------------------------------------------------- 09–13: sistema
 
 def fig_09(ctx: Contexto) -> list[Figura]:
+    ctx.parametros_fp()            # sin los parámetros del balance no hay rango de fase pesada: "no generada"
     validos = ctx.tabla_fp(True).dropna(subset=["rango_fp_pct"])
     medianas = mediana_por(validos, ["temporada", "eboe"]).drop(columns="coherente")
     vista = medianas.assign(eboe="eBOE " + medianas["eboe"].astype(str), temporada=medianas["temporada"].astype(str))
@@ -598,9 +616,10 @@ def fig_11(ctx: Contexto) -> list[Figura]:
                                         "Por la mezcla de MTPH y a igual MTPH (medias ajustadas). N = "
                                         f"{numero(r['n_base'], 0)} y {numero(r['n_nueva'], 0)}"),
                               tabla.merge(r["rangos"].assign(concepto="rango"), how="outer")))
-    umbral = validar_parametros(ctx.planta, ["umbral_paralelo_lh"])["umbral_paralelo_lh"]
-    turnos = datos_por_turno(preparar_datos(ctx.tabla_fp(False)),
-                             captado_por_turno(ctx.balance, primarias_por_turno(ctx.muestras, umbral)))
+    umbral = ctx.planta.umbral_paralelo_lh             # sin umbral: cada primaria con balance cuenta en su turno
+    modos = primarias_por_turno(ctx.muestras, umbral) if umbral is not None else None
+    turnos = datos_por_turno(preparar_datos(ctx.tabla_fp(False), ctx.agrupacion),
+                             captado_por_turno(ctx.balance, modos), ctx.agrupacion)
     medias = comparar_grupos(turnos, "captado_pct", "temporada")["medias"]
     figura_c = g.intervalos(medias, "Aceite captado por las primarias (%)", "%", 1)
     mas_100 = int((turnos["captado_pct"] > 100).sum())
@@ -631,7 +650,7 @@ def _boxplot_centrifuga(ctx: Contexto, variable: str, tipos: tuple, temporada=No
             bandas[equipo] = (rango["minimo"], rango["maximo"])
             fuentes.add(rango["fuente"])
     nombre, unidad = VARIABLES_CEN[variable]
-    figura = g.boxplot_por_equipo(datos, f"{nombre} ({unidad})", unidad, ORDEN_EQUIPOS, 2, bandas=bandas,
+    figura = g.boxplot_por_equipo(datos, f"{nombre} ({unidad})", unidad, orden_equipos(ctx.muestras), 2, bandas=bandas,
                                   nombre_banda=f"Referencia ({' y '.join(sorted(fuentes))})" if fuentes else "Referencia")
     return figura, datos
 
@@ -813,7 +832,8 @@ def fig_16(ctx: Contexto) -> list[Figura]:
     mensual = datos.groupby(["mes", "equipo"])["valor"].agg(n="count", mediana="median").reset_index()
     mensual = mensual.sort_values("mes", key=lambda c: c.map(MESES.index))
     figura = g.columnas_agrupadas(mensual, "mes", "equipo", "mediana", "Aceite en descarga (%, mediana)", "%", 2,
-                                  colores={e: g.color_equipo(e, ORDEN_EQUIPOS) for e in ORDEN_EQUIPOS})
+                                  colores={e: g.color_equipo(e, orden_equipos(ctx.muestras))
+                                           for e in orden_equipos(ctx.muestras)})
     figuras.append(Figura("16d", f"Aceite en descarga de la secundaria por mes {t}", f"Temporada {t}; sin copiadas",
                           f"N = {numero(len(datos), 0)} muestras", "Mediana por mes y equipo (marca de valor extremo: "
                           "se cuenta, no se excluye).",
@@ -928,7 +948,16 @@ def fig_19(ctx: Contexto) -> list[Figura]:
     return figuras
 
 
+def _no_aplica(motivo: str):
+    """Una figura que no aplica a la planta: queda "no generada" con el motivo (core.aplicabilidad)."""
+    def armar():
+        raise ValueError(motivo)
+    return armar
+
+
 def fig_19d(ctx: Contexto) -> list[Figura]:
+    if ctx.aplica[ANALISTA]:
+        raise ValueError(ctx.aplica[ANALISTA])
     lectura = lectura_por_quimico(ctx.eboe_personas())
     if lectura.empty:
         raise ValueError("hacen falta al menos dos químicos con N ≥ 20")
@@ -1138,6 +1167,10 @@ def fig_19lab(ctx: Contexto) -> list[Figura]:
                                 "Una muestra puede tener varios motivos. N = "
                                 f"{numero(len(marcadas), 0)} muestras marcadas", alto=1000), tabla)
 
+    sin_titulacion = ctx.aplica[TITULACION]           # la planta manda el resultado: no hay titulación que revisar
+    if sin_titulacion:
+        gramaje = formas_por_mes = formas_por_quimico = diferencia_formas = aceite_vs_gramaje = precision = digitos             = repetidas = analistas = vol_alto = _no_aplica(sin_titulacion)
+        normalidad = lambda *_: _no_aplica(sin_titulacion)()  # noqa: E731
     return _partes(ctx, [
         ("19e", "Gramaje de las muestras de salida", gramaje),
         ("19f", "Muestras pesadas a 5 g fijo por mes", formas_por_mes),

@@ -126,3 +126,23 @@ def test_igual_que_la_seccion_7(resumen_real, clave):
     assert calculado["rendimiento_medio"] == pytest.approx(esperado["rendimiento"], abs=TOLERANCIA_MEDIAS)
     assert calculado["aceite_entrada_medio"] == pytest.approx(esperado["aceite"], abs=TOLERANCIA_MEDIAS)
     assert calculado["fraccion_bajo_minimo"] * 100 == pytest.approx(esperado["bajo_80"], abs=TOLERANCIA_PORCENTAJE)
+
+
+def test_resumen_con_valor_reportado_sin_verano_ni_fuera_de_los_calculos(sesion):
+    from core.analisis import FUERA_DE_LOS_CALCULOS
+    planta = Planta(nombre="Sur", pais="Sudáfrica", cliente=Cliente(nombre="S", pais="Sudáfrica"))
+    equipo = Equipo(codigo="SU-BOE-01", nombre="eBOE 1", tipo="BOE", numero=1, linea=Linea(nombre="L", planta=planta))
+    entrada, salida = (PuntoMuestreo(tipo=t, nombre=t, equipo=equipo) for t in ("fruta entrada", "fruta salida"))
+    normal = Proceso(numero=1, temporada=2026, planta=planta)
+    verano = Proceso(numero=0, temporada=2026, planta=planta, etiqueta="verano 2026", en_comparaciones=False)
+
+    def reportado(punto, proceso, hora, valor, revisar=None):
+        return AnalisisScott(punto_muestreo=punto, proceso=proceso, fecha_hora=datetime(2026, 5, 1, hora),
+                             valor_reportado=valor, revisar=revisar, cargado_por="prueba")
+    sesion.add_all([planta, reportado(entrada, normal, 8, 5.0), reportado(salida, normal, 8, 0.5),          # 90 %
+                    reportado(entrada, verano, 10, 5.0), reportado(salida, verano, 10, 2.5),                # fuera
+                    reportado(entrada, normal, 12, 96.0, FUERA_DE_LOS_CALCULOS), reportado(salida, normal, 12, 0.6)])
+    sesion.commit()
+    resumen = resumen_eboe_por_temporada(sesion, planta.id, eficiencia_minima=0.80)
+    assert [(r["temporada"], r["pares"]) for r in resumen] == [(2026, 1)]
+    assert resumen[0]["eficiencia_media"] == pytest.approx(0.9)

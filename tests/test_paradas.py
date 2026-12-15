@@ -127,3 +127,35 @@ def test_eficiencia_por_turno_de_eboe_y_de_proceso():
     assert tabla.loc["M", "eficiencia_proceso"] == pytest.approx(4.0 / 5.0 * 100)      # 4 kg/MT / 5 kg/MT
     assert tabla.loc["N", "eficiencia_proceso"] == pytest.approx(3.0 / 6.0 * 100)
     assert eficiencia_por_turno(pares.iloc[0:0], toneladas, produccion).empty
+
+
+def test_ventanas_de_turnos_y_lectura_del_cip(planta_dos_turnos):
+    """El turno del CIP envasa menos y el siguiente envasa lo que quedó en los tanques: la ventana de 2 turnos no cae."""
+    from core.paradas import VENTANA_SIN_PARADA, comparar_ventanas, eficiencia_en_ventanas, lectura_cip
+    dias = pd.date_range("2026-08-01", periods=8)
+    filas_p, filas_r = [], []
+    for k, dia in enumerate(dias):
+        for turno in ("M", "N"):
+            filas_p.append({"eboe": 1, "fecha_produccion": dia, "turno": turno, "aceite_fruta": 5.0,
+                            "eficiencia_pct": 85.0})
+            aceite = 400.0
+            if k in (2, 5) and turno == "M":       # CIP en el turno M: 100 kg quedan en los tanques…
+                aceite = 300.0
+            if k in (2, 5) and turno == "N":       # … y se envasan en el turno N
+                aceite = 500.0
+            filas_r.append({"fecha_produccion": dia, "turno": turno, "fruta_t": 100.0, "aceite_envasado_kg": aceite})
+    pares, produccion = pd.DataFrame(filas_p), pd.DataFrame(filas_r)
+    toneladas = produccion[["fecha_produccion", "turno", "fruta_t"]]
+    con_turno = _paradas((date(2026, 8, 3), 180, "CIP general"), (date(2026, 8, 6), 180, "CIP general")).assign(
+        turno=["M", "M"])
+    orden = orden_turnos(planta_dos_turnos)
+    uno = eficiencia_en_ventanas(pares, toneladas, produccion, con_turno, orden, 1)
+    assert set(uno.loc[uno["categoria"] == "CIP general", "eficiencia_proceso"]) == {60.0}     # 3 kg/MT / 5
+    dos = eficiencia_en_ventanas(pares, toneladas, produccion, con_turno, orden, 2)
+    assert set(dos.loc[dos["categoria"] == "CIP general", "eficiencia_proceso"]) == {80.0}     # 8 / 2 / 5
+    assert (dos["categoria"] == VENTANA_SIN_PARADA).sum() > 0
+    tabla = comparar_ventanas(dos).set_index("motivo")
+    assert tabla.loc["CIP general", "diferencia"] == 0
+    texto = lectura_cip({"diferencia": -1.0, "p": 0.4}, tabla.loc["CIP general"].to_dict())
+    assert "no una pérdida" in texto
+    assert "no se explica" in lectura_cip({"diferencia": -6.0, "p": 0.001}, {"diferencia": -5.9, "p": 0.001})

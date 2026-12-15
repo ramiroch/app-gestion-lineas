@@ -57,10 +57,11 @@ from core.volatilizacion import (FRUTA_MINIMA_DIA, HIPOTESIS, RANGOS_FP, eficien
 from descargas import Descargas
 from core.aplicabilidad import BRIX, PARADAS
 from core.models import Planta
-from core.paradas import (OTROS_TURNOS, SIN_PARADA, categorias_de_dias, categorias_de_turnos, comparar_con_paradas,
+from core.paradas import (DIA_PARADA, VENTANA_SIN_PARADA, comparar_ventanas, eficiencia_en_ventanas, lectura_cip,
+                          OTROS_TURNOS, SIN_PARADA, categorias_de_dias, categorias_de_turnos, comparar_con_paradas,
                           con_parada, del_periodo, eficiencia_por_turno, meses_con_paradas, solo_meses,
                           turno_de_la_parada, orden_turnos as orden_turnos_planta)
-from filtros import (agrupacion_de_planta, aplica_planta, paradas_planta, tabla_planta, parametros_balance_o_nada, barra_filtros, cambios_planta, rango_planta, casilla_repetidas, centrifugas_planta, filtros_elegidos, motor,
+from filtros import (agrupacion_de_planta, aplica_planta, eficiencias_dia_planta, paradas_planta, tabla_planta, parametros_balance_o_nada, barra_filtros, cambios_planta, rango_planta, casilla_repetidas, centrifugas_planta, filtros_elegidos, motor,
                      mostrar_personas_planta, operadores_planta,
                      parametros_fase_pesada_planta, planta_elegida, produccion_con_borradores, produccion_planta,
                      tabla_emulsion_planta, tolerancia_calibre_planta, toneladas_planta,
@@ -889,6 +890,41 @@ def tabla_cruce(tabla: pd.DataFrame, nombre_base: str) -> pd.DataFrame:
         "p (Mann-Whitney)": tabla["p"].map(lambda p: texto_p(p) if pd.notna(p) else "—")})
 
 
+def bloque_perdida_o_envasado(pares, toneladas, produccion, con_turno, orden, meses, por_dia: pd.DataFrame,
+                              registro: Descargas) -> None:
+    """¿La caída del turno de la parada es pérdida o aceite que queda en los tanques y se envasa después? Eficiencia
+    de proceso de ventanas de 1 a 4 turnos que empiezan en el de la parada, contra ventanas sin parada."""
+    st.markdown("##### ¿Pérdida o aceite que se envasa después?")
+    filas, ventanas_dos = [], None
+    for n in (1, 2, 3, 4):
+        ventanas = eficiencia_en_ventanas(pares, toneladas, produccion, con_turno, orden, n)
+        if meses is not None:
+            ventanas = solo_meses(ventanas, meses)
+        comparacion = comparar_ventanas(ventanas)
+        if n == 2:
+            ventanas_dos = comparacion
+        filas += [{"Turnos juntos": {1: "solo el de la parada", 2: "parada + siguiente"}.get(n, f"parada + {n - 1}"),
+                   **fila} for fila in comparacion.to_dict("records")]
+    tabla = pd.DataFrame(filas)
+    registro.tabla(pd.DataFrame({
+        "Turnos juntos": tabla["Turnos juntos"], "Motivo": tabla["motivo"],
+        "N": tabla["n"].map(lambda v: numero(v, 0) + (" ⚠️" if v < 3 else "")),
+        "Eficiencia de proceso (%)": tabla["mediana"].map(lambda v: numero(v, 1)),
+        "Diferencia con sin parada (puntos)": tabla["diferencia"].map(lambda v: con_signo(v, 1)),
+        "p (Mann-Whitney)": tabla["p"].map(lambda p: texto_p(p) if pd.notna(p) else "—")}),
+        "Eficiencia de proceso en ventanas de turnos y paradas")
+    st.caption("Ventanas de turnos seguidos que empiezan en el turno de la parada (Σ aceite envasado / Σ fruta de los "
+               "turnos juntos, sobre el aceite en fruta de entrada ponderado), contra ventanas del mismo largo sin "
+               "ninguna parada. Si el aceite queda en los tanques y se envasa después, la caída del turno de la "
+               "parada desaparece al sumar los turnos siguientes.")
+    for motivo in [m for m in ventanas_dos["motivo"] if m != VENTANA_SIN_PARADA]:
+        dia = por_dia[(por_dia["categoria"] == DIA_PARADA) & (por_dia["motivo"] == motivo)]
+        dos = ventanas_dos[ventanas_dos["motivo"] == motivo]
+        if dia.empty or dos.empty:
+            continue
+        st.markdown(f"**{motivo}.** {lectura_cip(dia.iloc[0].to_dict(), dos.iloc[0].to_dict())}")
+
+
 def pestana_paradas(registro: Descargas) -> None:
     st.caption("Eficiencia de los días y turnos con parada contra los que no tuvieron (medianas, N y Mann-Whitney). "
                "El registro de paradas trae el día y las horas, no la hora: el turno de la parada se infiere del hueco "
@@ -908,7 +944,7 @@ def pestana_paradas(registro: Descargas) -> None:
     pares = pares_con_emulsion(datos, SIN_EMULSION)
     produccion = filtrar_produccion(produccion_planta(planta_id), filtros)
     toneladas = toneladas_planta(planta_id)
-    dias = eficiencias_por_dia(pares, None, toneladas, produccion)
+    dias = eficiencias_dia_planta(planta_id, filtros)
     turnos = eficiencia_por_turno(pares, toneladas, produccion)
     solo = st.checkbox("Solo los meses con paradas", value=True, key="sistema_paradas_meses",
                        help="La fruta y la época cambian en la temporada: se comparan los días y turnos de los mismos "
@@ -937,6 +973,9 @@ def pestana_paradas(registro: Descargas) -> None:
             registro.tabla(tabla_cruce(tabla, nombre_base), f"{nombre} {titulo.lower()} y paradas")
             if tabla.loc[tabla["categoria"] == base, "n"].iloc[0] < 3:
                 st.warning(f"Hay menos de 3 en {nombre_base}: la comparación no es representativa.")
+    bloque_perdida_o_envasado(pares, toneladas, produccion, con_turno, orden, meses if solo else None,
+                              comparar_con_paradas(dias, categorias_de_dias(dias["fecha_produccion"], paradas),
+                                                   "eficiencia_proceso", SIN_PARADA, ["fecha_produccion"]), registro)
     st.caption("Eficiencia de proceso = rendimiento de aceite envasado / aceite en fruta de entrada (por turno: el "
                "registro de producción del turno; por día: los días con "
                f"{numero(FRUTA_MINIMA_DIA, 0)} t o más). Turno siguiente: el que sigue al de la parada; día siguiente: "

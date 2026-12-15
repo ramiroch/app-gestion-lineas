@@ -153,13 +153,18 @@ def series_centrifugas(muestras: pd.DataFrame, equipos: dict[str, int], planta_i
     return series
 
 
-def series_de_planta(sesion: Session, planta_id: int) -> dict:
-    """Todas las series de VARIABLES_CONTROL de la planta (eBOE y centrífugas)."""
+def series_de_planta(sesion: Session, planta_id: int, solo_comparables: bool = False) -> dict:
+    """Todas las series de VARIABLES_CONTROL de la planta (eBOE y centrífugas). solo_comparables=True: sin los
+    procesos fuera de las comparaciones (Proceso.en_comparaciones = no, como la fruta de verano de SMNI)."""
     from core.analisis import tabla_analisis, tabla_emulsion
     from core.analisis_centrifugas import tabla_muestras
     equipos = sesion.scalars(select(Equipo).join(Linea).where(Linea.planta_id == planta_id)).all()
     eboes = {e.numero: (e.id, e.nombre) for e in equipos if e.tipo == TIPO_EBOE}
-    series = series_boe(tabla_analisis(sesion, planta_id), tabla_emulsion(sesion, planta_id), eboes, planta_id)
+    analisis, emulsion = tabla_analisis(sesion, planta_id), tabla_emulsion(sesion, planta_id)
+    if solo_comparables:
+        analisis = analisis[analisis["en_comparaciones"].fillna(True).astype(bool)]
+        emulsion = emulsion[emulsion["en_comparaciones"].fillna(True).astype(bool)]
+    series = series_boe(analisis, emulsion, eboes, planta_id)
     muestras = tabla_muestras(sesion, planta_id)
     if not muestras.empty:
         series |= series_centrifugas(muestras, {e.codigo: e.id for e in equipos}, planta_id)

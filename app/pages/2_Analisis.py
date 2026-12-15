@@ -44,8 +44,8 @@ from pestana_factores import pestana_factores
 from presentacion import en_presentacion
 from core.aplicabilidad import PARADAS, PLC
 from core.paradas import con_parada, del_periodo, horas_por_motivo_y_mes
-from core.volatilizacion import FRUTA_MINIMA_DIA, eficiencias_por_dia
-from filtros import (agrupacion_de_planta, aplica_planta, paradas_planta, barra_filtros, cambios_planta, casilla_repetidas, produccion_con_borradores, ultima_fecha_planta, filtros_elegidos, planta_elegida, produccion_planta, rango_planta,
+from core.volatilizacion import FRUTA_MINIMA_DIA
+from filtros import (agrupacion_de_planta, aplica_planta, eficiencias_dia_planta, paradas_planta, barra_filtros, cambios_planta, casilla_repetidas, produccion_con_borradores, ultima_fecha_planta, filtros_elegidos, planta_elegida, produccion_planta, rango_planta,
                      tabla_emulsion_planta, tabla_planta, toneladas_planta)
 from graficos import (PALETA, barras_uso, boxplot, boxplot_mensual, boxplot_temporadas, burbujas, columnas_mensuales,
                       columnas_mensuales_series, combinaciones_de_puntos,
@@ -90,7 +90,6 @@ def pestana_periodo(datos: pd.DataFrame, registro: Descargas) -> None:
     if datos.empty:
         st.info("No hay muestras con estos filtros.")
         return
-    todos = datos
     medias = medias_periodo(datos, toneladas_planta(planta_elegida()))     # las mismas del Inicio
     columnas = st.columns(4)
     tarjeta(columnas[0], "Aceite en fruta entrada", medias["entrada"], kg_t)
@@ -143,10 +142,10 @@ def pestana_periodo(datos: pd.DataFrame, registro: Descargas) -> None:
 
     bloque_evolucion_mensual(datos, registro)
     if not aplica_planta(planta_elegida())[PARADAS]:
-        bloque_paradas(todos, registro)
+        bloque_paradas(registro)
 
 
-def bloque_paradas(datos: pd.DataFrame, registro: Descargas) -> None:
+def bloque_paradas(registro: Descargas) -> None:
     """Horas sin procesar por motivo y mes del período, y la eficiencia por día con los días de parada en gris."""
     filtros = filtros_elegidos()
     st.subheader("Paradas de planta")
@@ -160,9 +159,7 @@ def bloque_paradas(datos: pd.DataFrame, registro: Descargas) -> None:
     vista = tabla_paradas.reset_index()
     registro.tabla(vista.style.format(precision=1, decimal=",", thousands=".", na_rep="—")
                    .format(precision=0, subset=["Días"]), "Horas sin procesar por motivo y mes")
-    pares = pares_con_emulsion(datos, SIN_EMULSION)
-    produccion = filtrar_produccion(produccion_planta(planta_elegida()), filtros)
-    dias = eficiencias_por_dia(pares, None, toneladas_planta(planta_elegida()), produccion)
+    dias = eficiencias_dia_planta(planta_elegida(), filtros)
     if dias.empty:
         return
     con = con_parada(paradas)
