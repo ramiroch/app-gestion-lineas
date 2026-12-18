@@ -1,6 +1,6 @@
-"""Regresión de LEDESMA: con la base real (data/app.db) y la foto guardada (data/regresion/ledesma.json, ninguna de
-las dos se sube), los números del informe de cierre y de la app no cambian. Se saltea si falta alguna. La foto se
-saca con python scripts/regresion_ledesma.py --guardar."""
+"""Regresión de las plantas cargadas: con la base real (data/app.db) y las fotos guardadas (data/regresion/*.json, una
+por planta; ninguna se sube), los números de los informes y de la app no cambian. Se saltea si faltan. Las fotos se
+sacan con python scripts/regresion_ledesma.py --planta "…" --guardar."""
 
 import importlib.util
 import json
@@ -31,11 +31,22 @@ def test_normalizar_y_diferencias():
         "/b/c: 2 → 3", "/d: nuevo (4)"]
 
 
-def test_ledesma_no_cambia():
+def test_ruta_foto():
     regresion = _modulo()
-    if not regresion.RUTA_FOTO.exists() or not (RAIZ / "data" / "app.db").exists():
-        pytest.skip("Sin la foto de regresión o sin la base real (no se suben a GitHub).")
-    guardada = json.loads(regresion.RUTA_FOTO.read_text(encoding="utf-8"))["foto"]
+    assert regresion.ruta_foto("LEDESMA") == regresion.RUTA_FOTO
+    assert regresion.ruta_foto("San Miguel Natural Ingredients").name == "san_miguel_natural_ingredients.json"
+    assert regresion.ruta_foto("Ramón Tuma").name == "ramon_tuma.json"
+
+
+FOTOS = sorted((RAIZ / "data" / "regresion").glob("*.json"))
+
+
+@pytest.mark.parametrize("ruta", FOTOS or [None], ids=[f.stem for f in FOTOS] or ["sin_fotos"])
+def test_planta_no_cambia(ruta):
+    regresion = _modulo()
+    if ruta is None or not (RAIZ / "data" / "app.db").exists():
+        pytest.skip("Sin fotos de regresión o sin la base real (no se suben a GitHub).")
+    guardada = json.loads(ruta.read_text(encoding="utf-8"))["foto"]
     with crear_sesion(crear_motor()) as sesion:
         planta = sesion.scalars(select(Planta).where(Planta.nombre == guardada["planta"])).one()
         actual = regresion.foto(sesion, planta)

@@ -33,6 +33,11 @@ ORIGENES_CAMBIO_OPERATIVO = ("informado por planta", "detectado en datos")
 # Motivo de una parada de planta (hoja DT de SMNI: columna CIP). "sin CIP" = la planilla dice NO.
 MOTIVOS_PARADA = ("CIP general", "limpieza de centrífugas", "fin de temporada", "sin CIP")
 VALOR_REPORTADO = "valor reportado"        # resultado anotado por la planta, sin los datos crudos de la titulación
+# Qué fruta procesa un eBOE en una temporada (LineaFrutaEboe): toda (un solo eBOE) o la grande / la chica (tamañada).
+LINEAS_FRUTA = ("toda la fruta", "fruta grande", "fruta chica")
+# PuntoMuestreo.tipo de la entrada de planta: muestra de fruta tomada antes de tamañar (en la batea), que vale para
+# todos los eBOE (Samifruit). No es una entrada repetida entre eBOE: es una sola muestra.
+TIPO_ENTRADA_PLANTA = "fruta entrada planta"
 
 
 class Base(DeclarativeBase):
@@ -296,6 +301,8 @@ class Turno(Base):
     hora_fin es el último minuto del turno. Si hora_inicio > hora_fin, el turno
     cruza la medianoche (N de 21:00 a 04:59). El turno de una hora se calcula con
     core.turnos.turno_de().
+    provisorio: la planta todavía no informó sus turnos y este es un turno único de día completo ("D") para que el
+    modelo funcione (producción por día, alertas); no es un turno real. Vacío = no.
     """
 
     __tablename__ = "turno"
@@ -306,6 +313,7 @@ class Turno(Base):
     nombre: Mapped[str] = mapped_column(String(20))  # "M", "T", "N"
     hora_inicio: Mapped[time] = mapped_column(Time)
     hora_fin: Mapped[time] = mapped_column(Time)
+    provisorio: Mapped[bool | None] = mapped_column(Boolean)
 
     planta: Mapped["Planta"] = relationship(back_populates="turnos")
 
@@ -912,4 +920,38 @@ class ParadaPlanta(Base):
     def validar_motivo(self, clave, valor):
         if valor is not None and valor not in MOTIVOS_PARADA:
             raise ValueError(f'Motivo de parada "{valor}" no válido. Usá uno de: {", ".join(MOTIVOS_PARADA)}.')
+        return valor
+
+
+class LineaFrutaEboe(Base):
+    """Qué fruta procesa un eBOE en una temporada y si lleva miniBOE en serie (hoja LineaFruta de los maestros).
+
+    linea_fruta: uno de LINEAS_FRUTA ("toda la fruta" con un solo eBOE; "fruta grande" o "fruta chica" cuando la fruta
+    se tamaña antes de los eBOE). con_miniboe: el eBOE tiene un miniBOE en serie y su salida se muestrea después del
+    mini (no se puede separar el efecto del mini). Las comparaciones entre eBOE la muestran (core.linea_fruta), porque
+    la línea de fruta puede cambiar de una temporada a otra. Único por equipo y temporada.
+    """
+
+    __tablename__ = "linea_fruta_eboe"
+    __table_args__ = (UniqueConstraint("equipo_id", "temporada"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    equipo_id: Mapped[int] = mapped_column(ForeignKey("equipo.id"))
+    temporada: Mapped[int]
+    linea_fruta: Mapped[str] = mapped_column(String(20))
+    con_miniboe: Mapped[bool] = mapped_column(Boolean, default=False)
+    nota: Mapped[str | None] = mapped_column(String(200))
+
+    equipo: Mapped["Equipo"] = relationship()
+
+    @validates("linea_fruta")
+    def validar_linea_fruta(self, clave, valor):
+        if valor not in LINEAS_FRUTA:
+            raise ValueError(f'Línea de fruta "{valor}" no válida. Usá una de: {", ".join(LINEAS_FRUTA)}.')
+        return valor
+
+    @validates("temporada")
+    def validar_temporada(self, clave, valor):
+        if not isinstance(valor, int) or not 2000 <= valor <= 2100:
+            raise ValueError(f'La temporada tiene que ser un año (dice {valor}).')
         return valor

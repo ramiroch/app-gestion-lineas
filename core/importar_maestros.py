@@ -1,7 +1,8 @@
 """Importa los datos maestros desde data/maestros_clientes.xlsx a la base.
 
-Lee las hojas Cliente, Planta, Turno, Linea, Equipo, PuntoMuestreo y RangoReferencia
-(en ese orden, porque cada una necesita a su "padre" ya cargado).
+Lee las hojas Cliente, Planta, Turno, Linea, Equipo, PuntoMuestreo, RangoReferencia y LineaFruta
+(en ese orden, porque cada una necesita a su "padre" ya cargado). LineaFruta (qué fruta procesa cada eBOE en cada
+temporada) y la columna "provisorio" de Turno son opcionales: una planilla sin ellas se carga igual.
 
 - Se puede correr muchas veces: si un registro ya existe se actualiza, no se duplica.
 - Una celda vacía se guarda vacía (también los parámetros de cálculo de la planta).
@@ -25,8 +26,8 @@ from sqlalchemy.orm import Session
 from core.crear_base import crear_tablas
 from core.db import crear_motor, crear_sesion
 from core.parametros import leer_cortes_mtph, leer_grupos_programa, leer_horas_rondas
-from core.models import (DESTINOS_FASE_PESADA, ESTADOS_EQUIPO, LADOS_CAPACIDAD, Cliente, Equipo, Linea, Planta, PuntoMuestreo,
-                         RangoReferencia, Turno)
+from core.models import (DESTINOS_FASE_PESADA, ESTADOS_EQUIPO, LADOS_CAPACIDAD, LINEAS_FRUTA, Cliente, Equipo,
+                         Linea, LineaFrutaEboe, Planta, PuntoMuestreo, RangoReferencia, Turno)
 
 CARPETA_DATOS = Path(__file__).resolve().parent.parent / "data"
 RUTA_PLANILLA = CARPETA_DATOS / "maestros_clientes.xlsx"
@@ -49,7 +50,10 @@ COLUMNAS = {
     "PuntoMuestreo": ["cliente", "planta", "equipo (codigo)", "tipo", "nombre"],
     "RangoReferencia": ["planta", "variable", "punto o equipo", "fruta", "minimo", "maximo",
                         "unidad", "fuente", "genera_alerta", "lado_capacidad"],
+    "LineaFruta": ["cliente", "planta", "equipo (codigo)", "temporada", "linea_fruta", "con_miniboe"],
 }
+# Hojas que pueden faltar en la planilla (se saltean).
+HOJAS_OPCIONALES = {"LineaFruta"}
 
 # Columnas que identifican un registro: dos filas con los mismos valores son el mismo registro.
 CLAVES = {
@@ -60,6 +64,7 @@ CLAVES = {
     "Equipo": ["codigo"],
     "PuntoMuestreo": ["cliente", "planta", "equipo (codigo)", "nombre"],
     "RangoReferencia": ["planta", "variable", "punto o equipo", "fruta"],
+    "LineaFruta": ["equipo (codigo)", "temporada"],
 }
 
 
@@ -272,6 +277,7 @@ def _fila_turno(sesion: Session, datos: dict):
         "nombre": _texto(datos["nombre"]),
         "hora_inicio": _hora(datos, "hora_inicio"),
         "hora_fin": _hora(datos, "hora_fin"),
+        "provisorio": _si_no(datos.get("provisorio"), por_defecto=False),
     }
     return _buscar(planta.turnos, nombre=campos["nombre"]), campos
 
@@ -364,6 +370,29 @@ def _fila_rango(sesion: Session, datos: dict):
     return existente, campos
 
 
+def _fila_linea_fruta(sesion: Session, datos: dict):
+    _obligatorios(datos, "cliente", "planta", "equipo (codigo)", "temporada", "linea_fruta")
+    planta = _buscar_planta(sesion, datos["cliente"], datos["planta"])
+    codigo = _texto(datos["equipo (codigo)"])
+    equipo = sesion.scalars(select(Equipo).where(Equipo.codigo == codigo)).first()
+    if equipo is None:
+        raise ErrorFila(f'El equipo "{codigo}" no existe en la hoja Equipo (o su fila tuvo un error).')
+    if equipo.linea.planta is not planta:
+        raise ErrorFila(f'El equipo "{codigo}" es de la planta "{equipo.linea.planta.nombre}", '
+                        f'no de "{datos["planta"]}".')
+    temporada = _entero(datos, "temporada")
+    if not 2000 <= temporada <= 2100:
+        raise ErrorFila(f"La temporada tiene que ser un año (dice {temporada}).")
+    linea_fruta = _texto(datos["linea_fruta"])
+    if linea_fruta not in LINEAS_FRUTA:
+        raise ErrorFila(f'Línea de fruta "{linea_fruta}" no válida. Usá una de: {", ".join(LINEAS_FRUTA)}.')
+    campos = {"equipo": equipo, "temporada": temporada, "linea_fruta": linea_fruta,
+              "con_miniboe": _si_no(datos["con_miniboe"], por_defecto=False), "nota": _texto(datos.get("nota"))}
+    existente = sesion.scalars(select(LineaFrutaEboe).where(LineaFrutaEboe.equipo_id == equipo.id,
+                                                            LineaFrutaEboe.temporada == temporada)).first()
+    return existente, campos
+
+
 # Orden de importación: cada hoja necesita que su "padre" ya esté cargado.
 HOJAS = [
     ("Cliente", Cliente, _fila_cliente),
@@ -373,6 +402,7 @@ HOJAS = [
     ("Equipo", Equipo, _fila_equipo),
     ("PuntoMuestreo", PuntoMuestreo, _fila_punto_muestreo),
     ("RangoReferencia", RangoReferencia, _fila_rango),
+    ("LineaFruta", LineaFrutaEboe, _fila_linea_fruta),
 ]
 
 
@@ -391,6 +421,8 @@ def importar_maestros(sesion: Session, ruta: Path = RUTA_PLANILLA) -> tuple[dict
     errores = []
     avisos = []
     for hoja, modelo, procesar_fila in HOJAS:
+        if hoja in HOJAS_OPCIONALES and hoja not in libro.sheetnames:
+            continue
         resumen[hoja] = {"creados": 0, "actualizados": 0}
         filas = leer_hoja(libro, hoja)
         repeticiones = Counter(_clave(hoja, datos) for _, datos in filas)

@@ -1,17 +1,22 @@
 """Foto de regresión de una planta (LEDESMA por defecto): los números del informe de cierre y de la app, para comprobar
-que un cambio (por ejemplo, sumar otra planta) no mueve ningún resultado.
+que un cambio (por ejemplo, sumar otra planta) no mueve ningún resultado. Una foto por planta en data/regresion/
+(ledesma.json, san_miguel_natural_ingredients.json, …; no se suben).
 
 Uso:
-    python scripts/regresion_ledesma.py --guardar      # saca la foto → data/regresion/ledesma.json (no se sube)
-    python scripts/regresion_ledesma.py                # la recalcula y muestra las diferencias contra la foto
+    python scripts/regresion_ledesma.py --guardar                    # saca la foto de LEDESMA
+    python scripts/regresion_ledesma.py --planta "San Miguel Natural Ingredients" --guardar
+    python scripts/regresion_ledesma.py                              # recalcula LEDESMA y muestra las diferencias
+    python scripts/regresion_ledesma.py --todas                      # compara todas las plantas que tienen foto
 
 Qué entra en la foto (todo con las funciones de la app, nada calculado aparte):
 - resumen.json del informe de cierre (scripts/exportar_reunion.py, sin PNG y anonimizado).
+- resumen_informe.json del informe de temporada en inglés (scripts/exportar_informe.py, última temporada con datos,
+  sin PNG y anonimizado) y qué figuras de los dos informes no se generaron, con su motivo.
 - Tarjetas del Inicio de cada temporada (core.inicio.tarjetas_periodo, con los botones de temporada).
 - Límites congelados vigentes (variable, ámbito, LC, LCS, LCI, σ, σ dentro y N).
 - Alertas: cantidad por estado y por variable.
 - Cantidad de registros de la planta por tabla (análisis Scott, centrífugas, producción, lecturas, cambios).
-La prueba tests/test_regresion_ledesma.py compara la foto con lo recalculado (se saltea si no hay foto o base).
+La prueba tests/test_regresion_ledesma.py compara cada foto con lo recalculado (se saltea si no hay fotos o base).
 """
 
 import argparse
@@ -34,7 +39,8 @@ from core.inicio import tarjetas_periodo, temporadas_con_datos  # noqa: E402
 from core.models import (AnalisisScott, CambioOperativo, Equipo, LecturaOperacion, LimitesControl, Linea,  # noqa: E402
                          MuestraCentrifuga, Planta, PuntoMuestreo, RegistroProduccion)
 
-RUTA_FOTO = RAIZ / "data" / "regresion" / "ledesma.json"
+CARPETA_FOTOS = RAIZ / "data" / "regresion"
+RUTA_FOTO = CARPETA_FOTOS / "ledesma.json"
 DECIMALES = 9            # los números se comparan redondeados a 9 decimales (ruido de punto flotante afuera)
 
 
@@ -53,9 +59,16 @@ def normalizar(valor):
     return str(valor)
 
 
-def _exportador():
-    ruta = RAIZ / "scripts" / "exportar_reunion.py"
-    especificacion = importlib.util.spec_from_file_location("exportar_reunion", ruta)
+def ruta_foto(nombre_planta: str) -> Path:
+    """Archivo de la foto de una planta: data/regresion/<nombre en minúsculas, sin acentos ni espacios>.json."""
+    import unicodedata
+    simple = unicodedata.normalize("NFKD", nombre_planta).encode("ascii", "ignore").decode().lower()
+    return CARPETA_FOTOS / ("_".join("".join(c if c.isalnum() else " " for c in simple).split()) + ".json")
+
+
+def _exportador(nombre: str = "exportar_reunion"):
+    ruta = RAIZ / "scripts" / f"{nombre}.py"
+    especificacion = importlib.util.spec_from_file_location(nombre, ruta)
     modulo = importlib.util.module_from_spec(especificacion)
     especificacion.loader.exec_module(modulo)
     return modulo
@@ -85,15 +98,24 @@ def _limites(sesion, planta_id: int) -> list[dict]:
 
 def foto(sesion, planta: Planta) -> dict:
     """Los números de la planta que no tienen que cambiar (ver el docstring del módulo), normalizados."""
-    exportador = _exportador()
+    no_generadas = lambda figuras: {f.codigo: f.motivo for f in figuras if f.motivo}   # noqa: E731
+    temporadas = temporadas_con_datos(sesion, planta)
     with tempfile.TemporaryDirectory() as carpeta:
-        exportador.exportar(sesion, planta, Path(carpeta), con_nombres=False, png=False, avisar=lambda *_: None)
+        figuras = _exportador().exportar(sesion, planta, Path(carpeta), con_nombres=False, png=False,
+                                         avisar=lambda *_: None)
         resumen = json.loads((Path(carpeta) / "resumen.json").read_text(encoding="utf-8"))
-    tarjetas = {str(t): tarjetas_periodo(sesion, planta, desde, hasta)
-                for t, (desde, hasta) in temporadas_con_datos(sesion, planta).items()}
+    informe = None
+    if temporadas:
+        with tempfile.TemporaryDirectory() as carpeta:
+            figuras_informe = _exportador("exportar_informe").exportar(
+                sesion, planta, max(temporadas), Path(carpeta), con_nombres=False, png=False, avisar=lambda *_: None)
+            informe = {"temporada": max(temporadas), "no_generadas": no_generadas(figuras_informe),
+                       "resumen": json.loads((Path(carpeta) / "resumen_informe.json").read_text(encoding="utf-8"))}
+    tarjetas = {str(t): tarjetas_periodo(sesion, planta, desde, hasta) for t, (desde, hasta) in temporadas.items()}
     alertas = listar_alertas(sesion, planta.id, estados=None)
     return normalizar({
-        "planta": planta.nombre, "resumen_reunion": resumen, "tarjetas_inicio": tarjetas,
+        "planta": planta.nombre, "resumen_reunion": resumen, "reunion_no_generadas": no_generadas(figuras),
+        "informe_temporada": informe, "tarjetas_inicio": tarjetas,
         "limites_vigentes": _limites(sesion, planta.id),
         "alertas": {"total": len(alertas), "por_estado": alertas["estado"].value_counts().sort_index().to_dict(),
                     "por_variable": alertas["variable"].value_counts().sort_index().to_dict()},
@@ -121,23 +143,31 @@ def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Foto de regresión de una planta.")
     parser.add_argument("--planta", default="LEDESMA")
+    parser.add_argument("--todas", action="store_true", help="compara todas las plantas que tienen foto")
     parser.add_argument("--guardar", action="store_true", help="guarda la foto (si no, compara contra la guardada)")
-    parser.add_argument("--foto", default=str(RUTA_FOTO))
+    parser.add_argument("--foto", help="archivo de la foto (por defecto, el de la planta en data/regresion/)")
     args = parser.parse_args()
-    with crear_sesion(crear_motor()) as sesion:
-        planta = sesion.scalars(select(Planta).where(Planta.nombre == args.planta)).one()
-        actual = foto(sesion, planta)
-    ruta = Path(args.foto)
-    if args.guardar:
-        ruta.parent.mkdir(parents=True, exist_ok=True)
-        ruta.write_text(json.dumps({"guardada": str(date.today()), "foto": actual}, ensure_ascii=False, indent=1),
-                        encoding="utf-8")
-        print(f"Foto guardada en {ruta}")
-        return
-    guardada = json.loads(ruta.read_text(encoding="utf-8"))["foto"]
-    cambios = diferencias(guardada, actual)
-    print("Sin diferencias." if not cambios else f"{len(cambios)} diferencias:\n" + "\n".join(cambios))
-    sys.exit(1 if cambios else 0)
+    if args.todas:
+        rutas = sorted(CARPETA_FOTOS.glob("*.json"))
+        plantas = [json.loads(r.read_text(encoding="utf-8"))["foto"]["planta"] for r in rutas]
+    else:
+        plantas, rutas = [args.planta], [Path(args.foto) if args.foto else ruta_foto(args.planta)]
+    hay_cambios = False
+    for nombre, ruta in zip(plantas, rutas):
+        with crear_sesion(crear_motor()) as sesion:
+            planta = sesion.scalars(select(Planta).where(Planta.nombre == nombre)).one()
+            actual = foto(sesion, planta)
+        if args.guardar:
+            ruta.parent.mkdir(parents=True, exist_ok=True)
+            ruta.write_text(json.dumps({"guardada": str(date.today()), "foto": actual}, ensure_ascii=False,
+                                       indent=1), encoding="utf-8")
+            print(f"{nombre}: foto guardada en {ruta}")
+            continue
+        cambios = diferencias(json.loads(ruta.read_text(encoding="utf-8"))["foto"], actual)
+        hay_cambios |= bool(cambios)
+        print(f"{nombre}: " + ("sin diferencias." if not cambios
+                               else f"{len(cambios)} diferencias:\n" + "\n".join(cambios)))
+    sys.exit(1 if hay_cambios else 0)
 
 
 if __name__ == "__main__":

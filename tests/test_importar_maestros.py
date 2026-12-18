@@ -332,3 +332,35 @@ def test_grupos_de_programa_mal_escritos_van_al_reporte(sesion, datos, tmp_path)
     datos["Planta"][1][23] = "≤ 9; 8–10"                                  # se pisan
     _, errores, _ = importar_maestros(sesion, escribir_planilla(tmp_path / "m.xlsx", datos))
     assert any("Grupos de programa" in e[2] and "se pisan" in e[2] for e in errores)
+
+
+def test_linea_fruta_y_turno_provisorio(sesion, datos, tmp_path):
+    """La hoja LineaFruta (opcional) carga la línea de fruta de cada eBOE por temporada y valida sus valores; la columna
+    provisorio de Turno marca el turno único de día completo de una planta sin turnos definidos."""
+    from core.models import LineaFrutaEboe
+    datos["Turno"][0].append("provisorio")
+    datos["Turno"].append(["CLIENTE B", "Planta Sur", "D", time(6, 0), time(5, 59), "sí"])
+    datos["LineaFruta"] = [
+        ["cliente", "planta", "equipo (codigo)", "temporada", "linea_fruta", "con_miniboe", "nota"],
+        ["CLIENTE A", "Planta Norte", "NOR-BOE-01", 2030, "fruta chica", "sí", None],
+        ["CLIENTE A", "Planta Norte", "NOR-BOE-02", 2030, "fruta grande", None, None],
+        ["CLIENTE A", "Planta Norte", "NOR-BOE-02", 2031, "mediana", "no", None],          # no válida
+        ["CLIENTE B", "Planta Sur", "NOR-BOE-01", 2031, "fruta chica", "no", None],       # equipo de otra planta
+    ]
+    resumen, errores, _ = importar_maestros(sesion, escribir_planilla(tmp_path / "m.xlsx", datos))
+    assert resumen["LineaFruta"] == {"creados": 2, "actualizados": 0}
+    assert [(hoja, fila) for hoja, fila, _ in errores] == [("LineaFruta", 4), ("LineaFruta", 5)]
+    filas = {(l.equipo.codigo, l.temporada): (l.linea_fruta, l.con_miniboe) for l in sesion.scalars(
+        select(LineaFrutaEboe))}
+    assert filas == {("NOR-BOE-01", 2030): ("fruta chica", True), ("NOR-BOE-02", 2030): ("fruta grande", False)}
+    sur = sesion.scalars(select(Planta).where(Planta.nombre == "Planta Sur")).one()
+    sur.hora_inicio_dia = time(6, 0)
+    assert [(t.nombre, t.provisorio) for t in sur.turnos] == [("D", True)]
+    assert turno_de(sur, datetime(2030, 5, 1, 3, 0)).nombre == "D"
+    norte = sesion.scalars(select(Planta).where(Planta.nombre == "Planta Norte")).one()
+    assert {t.provisorio for t in norte.turnos} == {False}
+
+
+def test_planilla_sin_hoja_linea_fruta_se_carga_igual(sesion, datos, tmp_path):
+    resumen, errores, _ = importar_maestros(sesion, escribir_planilla(tmp_path / "m.xlsx", datos))
+    assert errores == [] and "LineaFruta" not in resumen

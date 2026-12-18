@@ -77,6 +77,21 @@ Sistema de gestión para las líneas de aceite y jugo de los clientes de Brown. 
 - Parámetros de planta nuevos (también de LEDESMA): `grupos_programa` (texto, "≤ 9; 9,5–10,5; ≥ 11") y `cortes_mtph` ("11, 13, 15"); sin valor por defecto.
 - `python -m core.crear_base` ahora también hace opcionales las columnas que el modelo acepta vacías (`hacer_opcionales`: PostgreSQL DROP NOT NULL; SQLite rearma la tabla, sin perder datos).
 
+### Planta Samifruit Uruguay (tercera planta, limón; detalle en `docs/mapeo_samifruit.md`, que no se sube)
+- Se suma por etapas como SMNI; antes de cada commit, `python scripts/regresion_ledesma.py --todas` (una foto por planta
+  en data/regresion/, con el informe de cierre y el informe en inglés) tiene que dar sin diferencias. Sin nombres de
+  personas ni valores de la planta en el código ni en GitHub.
+- Cliente SAMIFRUIT (grupo San Miguel, en las observaciones de la planta). eBOE SAM-BOE-01 (con miniBOE SAM-MBOE-01
+  en serie), SAM-BOE-02 (desde 2025) y SAM-BOE-03 "Pendiente de instalación" (2027).
+- Línea de fruta por eBOE y temporada (`LineaFrutaEboe`, hoja LineaFruta de los maestros, `core/linea_fruta.py`:
+  `etiqueta_eboe` → "eBOE 1 (fruta chica + mini)"); la orientación grande/chica se invirtió entre 2025 y 2026, así que
+  toda comparación entre eBOE muestra la línea de fruta.
+- La salida del eBOE 1 se mide siempre después del mini: punto "Salida eBOE 1 + mini".
+- Entrada de planta: una sola muestra en la batea, antes de tamañar, que vale para todos los eBOE
+  (`TIPO_ENTRADA_PLANTA` = "fruta entrada planta", en el equipo SAM-ENT-01 "Batea (entrada de planta)", tipo "Entrada
+  de planta": un lugar de muestreo, no un equipo de MC). No es una entrada repetida entre eBOE.
+- Turnos sin definir: un único turno "D" de 06:00 a 05:59 con `Turno.provisorio` = sí (no es un turno real).
+
 ### Datos maestros
 - Única fuente: `data/maestros_clientes.xlsx`. Se cargan con `python -m core.importar_maestros` (se puede correr muchas veces; las filas con error van a `data/reporte_maestros.csv`).
 - Cada equipo se identifica por su `codigo` (SIGLA_PLANTA-TIPO-NN, por ejemplo LED-BOE-01), único y que **nunca cambia**.
@@ -175,7 +190,7 @@ python -m core.importar_ledesma --archivo "data/historico/Control eBOE Naranja 2
 python -m core.importar_centrifugas --archivo "data/historico/Control de CENTRIFUGAS Naranja 26.xlsx" --formato 2026 --solo-nuevos --simular
 streamlit run app/app.py        # abrir la app
 python scripts/exportar_reunion.py --con-nombres   # figuras de la reunión de cierre (sin el flag: anonimizado)
-python scripts/regresion_ledesma.py              # compara LEDESMA contra la foto (--guardar: la saca de nuevo)
+python scripts/regresion_ledesma.py --todas      # compara cada planta con su foto (--planta "…" --guardar: la saca de nuevo)
 python -m core.copia_prueba      # copia data/app.db a data/app_prueba.db (modo prueba)
 $env:APP_DB = "data\app_prueba.db"; streamlit run app/app.py --client.toolbarMode=developer   # modo prueba (PowerShell): cartel en todas las páginas y menú de desarrollador
 pytest                          # correr las pruebas

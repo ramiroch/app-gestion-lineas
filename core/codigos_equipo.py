@@ -44,6 +44,7 @@ ABREVIATURAS_TIPO = {
     "Centrífuga primaria": "CEN",
     "Centrífuga secundaria": "CSE",
     "Pulidora": "PUL",
+    "Entrada de planta": "ENT",      # lugar de muestreo de la fruta antes de tamañar (batea), no un equipo de MC
 }
 
 
